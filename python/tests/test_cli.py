@@ -30,10 +30,18 @@ def test_keygen_writes_a_private_file(tmp_path: Path, capsys: pytest.CaptureFixt
     out = tmp_path / "domain.jwk"
     code, data = _json(capsys, "keygen", "--out", str(out))
     assert code == 0
+    assert data["algorithm"] == "mldsa65"
     assert stat.S_IMODE(os.stat(out).st_mode) == 0o600
-    assert json.loads(out.read_text())["d"] not in json.dumps(data)
+    assert json.loads(out.read_text())["priv"] not in json.dumps(data)
     assert main(["keygen", "--out", str(out)]) == 2  # never overwrites
     assert "exists" in capsys.readouterr().err
+
+    for alg, secret_field in [("mldsa44", "priv"), ("es384", "d"), ("ed25519", "d")]:
+        p = tmp_path / f"{alg}.jwk"
+        code, data = _json(capsys, "keygen", "--algorithm", alg, "--out", str(p))
+        assert code == 0
+        assert data["algorithm"] == alg
+        assert json.loads(p.read_text())[secret_field] not in json.dumps(data)
 
 
 def test_full_flow(tmp_path: Path, capsys: pytest.CaptureFixture[str], sketch: ModuleType) -> None:
@@ -182,7 +190,22 @@ def test_dns_revoke(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
         capsys, "dns", "--key", str(key), "--host", "acme.example", "--selector", "s1", "--revoke"
     )
     assert code == 0
-    assert out.strip().endswith('"v=COLOPHON0; k=ed25519; p="')
+    assert out.strip().endswith('"v=COLOPHON0; k=mldsa65; p="')
+
+    # Revoke without a private key on disk (emergency revocation)
+    code, out = _run(
+        capsys,
+        "dns",
+        "--host",
+        "acme.example",
+        "--selector",
+        "s1",
+        "--algorithm",
+        "es384",
+        "--revoke",
+    )
+    assert code == 0
+    assert out.strip().endswith('"v=COLOPHON0; k=es384; p="')
 
 
 @pytest.mark.network

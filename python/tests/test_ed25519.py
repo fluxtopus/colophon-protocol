@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-from colophon_protocol import AgentKey, DomainKey
+from colophon_protocol import AgentKey, Algorithm, DomainKey
 from colophon_protocol._ed25519 import small_order, valid_public_key
 
 P = 2**255 - 19
@@ -36,5 +36,5 @@ def test_encodings_that_do_not_decode(encoding: bytes) -> None:
 
 def test_generated_keys_are_valid() -> None:
     for _ in range(20):
-        assert valid_public_key(DomainKey.generate().public_bytes)
-        assert valid_public_key(AgentKey.generate().public_bytes)
+        assert valid_public_key(DomainKey.generate(Algorithm.ED25519).public_bytes)
+        assert valid_public_key(AgentKey.generate(Algorithm.ED25519).public_bytes)

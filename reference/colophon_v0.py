@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import hmac
 import json
 import re
 import sys
@@ -21,7 +22,10 @@ from email.message import EmailMessage
 from typing import Protocol
 
 from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.asymmetric import ec, mldsa
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
+from cryptography.hazmat.primitives.asymmetric.utils import encode_dss_signature
 from cryptography.hazmat.primitives.serialization import (
     Encoding,
     NoEncryption,
@@ -37,10 +41,24 @@ MIN_REMAINING = 6 * 3600  # a signer SHOULD NOT sign with less credential life l
 MAX_LIFETIME = 24 * 3600
 MAX_SCOPE_BYTES = 280
 MAX_NAME_BYTES = 128
-MAX_HEADER_BYTES = 2560  # the Colophon-Signature value, whitespace removed
-MAX_CREDENTIAL_BYTES = 2048  # the c tag value
+MAX_HEADER_BYTES = 16384  # the Colophon-Signature value, whitespace removed (§6.2, §7.7)
+MAX_CREDENTIAL_BYTES = 10240  # the c tag value (§5.1, §7.7)
 MAX_INT = 2**53 - 1
 MISS_LIMIT = 20  # DNS misses per domain per hour (RECOMMENDED; the vectors use it)
+
+# Supported signature algorithms: DNS `k=` tag <-> JWS `alg` (§4.1, §5.1, §6.5).
+KEY_ALG_TO_JWS = {
+    "ed25519": "EdDSA",
+    "es384": "ES384",
+    "mldsa44": "ML-DSA-44",
+    "mldsa65": "ML-DSA-65",
+}
+JWS_ALG_TO_KEY = {v: k for k, v in KEY_ALG_TO_JWS.items()}
+PUBLIC_KEY_LENGTHS = {"ed25519": 32, "es384": 97, "mldsa44": 1312, "mldsa65": 1952}
+SIGNATURE_LENGTHS = {"ed25519": 64, "es384": 96, "mldsa44": 2420, "mldsa65": 3309}
+P384_N = (
+    0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFC7634D81F4372DDF581A0DB248B0A77AECEC196ACCC52973
+)
 
 # Every grammar is matched against the whole value (fullmatch), never with match() or a $ anchor.
 LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
@@ -178,17 +196,64 @@ def jws_sign(header: dict, payload: bytes, key: SigningKey) -> tuple[str, str, s
     return h, p, s
 
 
-def jws_check(h: str, p: str, s: str, public: bytes) -> bool:
-    """Ed25519 as §6.5 makes it exact. The cryptography package checks S < L and the equation
-    without the cofactor; the check on R is added here. Keys are checked where they are read."""
+def jws_check(h: str, p: str, s: str, public: bytes, alg: str = "ed25519") -> bool:
+    """Verify a JWS signature for any supported algorithm (§6.5)."""
     try:
         sig = unb64u(s)
-        if len(sig) == 64 and small_order(sig[:32]):
+        if len(sig) != SIGNATURE_LENGTHS[alg]:
             return False
-        Ed25519PublicKey.from_public_bytes(public).verify(sig, f"{h}.{p}".encode("ascii"))
-        return True
-    except (InvalidSignature, ValueError):
+        signing_bytes = f"{h}.{p}".encode("ascii")
+        if alg == "ed25519":
+            if small_order(sig[:32]):
+                return False
+            Ed25519PublicKey.from_public_bytes(public).verify(sig, signing_bytes)
+            return True
+        if alg == "es384":
+            r_int = int.from_bytes(sig[:48], "big")
+            s_int = int.from_bytes(sig[48:], "big")
+            if not (0 < r_int < P384_N and 0 < s_int < P384_N):
+                return False
+            ec_pub = ec.EllipticCurvePublicKey.from_encoded_point(ec.SECP384R1(), public)
+            ec_pub.verify(encode_dss_signature(r_int, s_int), signing_bytes, ec.ECDSA(hashes.SHA384()))
+            return True
+        if alg == "mldsa44":
+            mldsa.MLDSA44PublicKey.from_public_bytes(public).verify(sig, signing_bytes)
+            return True
+        if alg == "mldsa65":
+            mldsa.MLDSA65PublicKey.from_public_bytes(public).verify(sig, signing_bytes)
+            return True
         return False
+    except (InvalidSignature, ValueError, KeyError):
+        return False
+
+
+def valid_public_key_for(alg: str, data: bytes) -> bool:
+    """§6.5: whether `data` is a valid public key for `alg`."""
+    if len(data) != PUBLIC_KEY_LENGTHS.get(alg):
+        return False
+    if alg == "ed25519":
+        return valid_key(data)
+    if alg == "es384":
+        if data[0] != 0x04:
+            return False
+        try:
+            ec.EllipticCurvePublicKey.from_encoded_point(ec.SECP384R1(), data)
+            return True
+        except ValueError:
+            return False
+    if alg == "mldsa44":
+        try:
+            mldsa.MLDSA44PublicKey.from_public_bytes(data)
+            return True
+        except ValueError:
+            return False
+    if alg == "mldsa65":
+        try:
+            mldsa.MLDSA65PublicKey.from_public_bytes(data)
+            return True
+        except ValueError:
+            return False
+    return False
 
 
 # ---------------------------------------------------------------- Ed25519 points (§6.5)
@@ -595,12 +660,16 @@ def signing_input(msg: Part, credential: str) -> dict:
 # ---------------------------------------------------------------- issuing and signing
 
 
-def dns_record(domain_key: Ed25519PrivateKey) -> str:
+def dns_record(domain_key: Ed25519PrivateKey | bytes, alg: str = "ed25519") -> str:
+    if isinstance(domain_key, bytes):
+        return f"v=COLOPHON0; k={alg}; p={b64u(domain_key)}"
     return f"v=COLOPHON0; k=ed25519; p={public_x(domain_key)}"
 
 
-def issue_credential(domain_key: SigningKey, selector: str, claims: dict) -> str:
-    header = {"alg": "EdDSA", "kid": selector, "typ": "colophon-cred+jwt"}
+def issue_credential(
+    domain_key: SigningKey, selector: str, claims: dict, alg: str = "EdDSA"
+) -> str:
+    header = {"alg": alg, "kid": selector, "typ": "colophon-cred+jwt"}
     h, p, s = jws_sign(header, jcs(claims), domain_key)
     return f"{h}.{p}.{s}"
 
@@ -631,6 +700,7 @@ def sign(
     iat: int,
     nonce: str,
     strict: bool = True,
+    alg: str = "EdDSA",
 ) -> bytes:
     """Sign the bytes that will be sent, and return them with Colophon-Signature prepended.
 
@@ -640,7 +710,7 @@ def sign(
         if claims["exp"] - iat < MIN_REMAINING:
             raise ValueError("credential too close to expiry to sign with")
     payload = jcs(signing_input(parse_part(raw), credential))
-    header = {"alg": "EdDSA", "iat": iat, "nonce": nonce, "typ": "colophon-sig"}
+    header = {"alg": alg, "iat": iat, "nonce": nonce, "typ": "colophon-sig"}
     h, _, s = jws_sign(header, payload, agent_key)
     value = f"v={VERSION}; c={credential}; b={h}..{s}"
     if strict and (len(credential) > MAX_CREDENTIAL_BYTES or len(value) > MAX_HEADER_BYTES):
@@ -755,8 +825,8 @@ def authentication_results(verdict: Verdict) -> str:
     return f'colophon={result} reason="{verdict.reason}"'
 
 
-def domain_key(answers: list[str]) -> bytes:
-    """§7.4: the one Colophon record at the name, or Fail."""
+def domain_key(answers: list[str]) -> tuple[str, bytes]:
+    """§7.4: the one Colophon record at the name -> (k_alg, key_bytes), or Fail."""
     records = []
     for answer in answers:
         if not answer.isascii():
@@ -770,7 +840,8 @@ def domain_key(answers: list[str]) -> bytes:
     if len(records) != 1:
         raise Fail("key_not_found")
     record = records[0]
-    if record.get("k") != "ed25519" or "p" not in record:
+    alg = record.get("k")
+    if alg not in KEY_ALG_TO_JWS or "p" not in record:
         raise Fail("key_not_found")
     if record["p"] == "":
         raise Fail("key_revoked")
@@ -778,9 +849,9 @@ def domain_key(answers: list[str]) -> bytes:
         key = unb64u(record["p"])
     except ValueError:
         raise Fail("key_not_found") from None
-    if len(key) != 32 or not valid_key(key):
+    if not valid_public_key_for(alg, key):
         raise Fail("key_not_found")
-    return key
+    return alg, key
 
 
 def is_int(value: object) -> bool:
@@ -805,7 +876,7 @@ def valid_principal(p: object) -> bool:
     return False
 
 
-def agent_key(claims: dict) -> bytes:
+def agent_key(claims: dict) -> tuple[str, bytes]:
     """§7.2 step 13: each claim has its JSON type and matches its grammar in full."""
     iat, exp = claims.get("iat"), claims.get("exp")
     if not (is_int(iat) and is_int(exp) and iat < exp <= iat + MAX_LIFETIME):
@@ -827,15 +898,27 @@ def agent_key(claims: dict) -> bytes:
         raise Fail("credential_invalid")
     cnf = claims.get("cnf")
     jwk = cnf.get("jwk") if isinstance(cnf, dict) else None
-    if not isinstance(jwk, dict) or jwk.get("kty") != "OKP" or jwk.get("crv") != "Ed25519":
+    if not isinstance(jwk, dict):
         raise Fail("credential_invalid")
+    kty = jwk.get("kty")
     try:
-        key = unb64u(jwk.get("x"))
+        if kty == "OKP" and jwk.get("crv") == "Ed25519":
+            alg, key = "ed25519", unb64u(jwk.get("x"))
+        elif kty == "EC" and jwk.get("crv") == "P-384":
+            x, y = unb64u(jwk.get("x")), unb64u(jwk.get("y"))
+            if len(x) != 48 or len(y) != 48:
+                raise Fail("credential_invalid")
+            alg, key = "es384", b"\x04" + x + y
+        elif kty == "AKP" and jwk.get("alg") in ("ML-DSA-44", "ML-DSA-65"):
+            alg = JWS_ALG_TO_KEY[jwk["alg"]]
+            key = unb64u(jwk.get("pub"))
+        else:
+            raise Fail("credential_invalid")
     except ValueError:
         raise Fail("credential_invalid") from None
-    if len(key) != 32 or not valid_key(key):
+    if not valid_public_key_for(alg, key):
         raise Fail("credential_invalid")
-    return key
+    return alg, key
 
 
 def verify(raw: bytes, arrival: Arrival) -> Verdict:
@@ -901,8 +984,9 @@ def _verify(raw: bytes, arrival: Arrival) -> tuple[dict, dict]:
 
     # 8. the credential's header and issuer
     selector = cred_header.get("kid")
+    cred_alg = cred_header.get("alg")
     if (
-        cred_header.get("alg") != "EdDSA"
+        cred_alg not in JWS_ALG_TO_KEY
         or cred_header.get("typ") != "colophon-cred+jwt"
         or "crit" in cred_header
         or not isinstance(selector, str)
@@ -917,14 +1001,14 @@ def _verify(raw: bytes, arrival: Arrival) -> tuple[dict, dict]:
         raise Fail("dns_limited")
     if name in arrival.dns and arrival.dns[name] is None:
         raise Fail("dns_error")
-    key = domain_key(arrival.dns.get(name) or [])
+    dom_alg, key = domain_key(arrival.dns.get(name) or [])
 
-    # 12. the credential's signature
-    if not jws_check(ch, cp, cs, key):
+    # 12. the credential's signature (alg must match the DNS key's k=)
+    if KEY_ALG_TO_JWS[dom_alg] != cred_alg or not jws_check(ch, cp, cs, key, dom_alg):
         raise Fail("credential_invalid")
 
     # 13 to 15. the claims, the arrival time, the address
-    public = agent_key(claims)
+    ag_alg, public = agent_key(claims)
     if not claims["iat"] - SKEW <= t_arr <= claims["exp"] + GRACE:
         raise Fail("credential_expired")
     if claims["from"] != sender:
@@ -933,10 +1017,10 @@ def _verify(raw: bytes, arrival: Arrival) -> tuple[dict, dict]:
     # 16, 17. the layout, then the signing input
     payload = jcs(signing_input(msg, credential))
 
-    # 18, 19. the agent signature
+    # 18, 19. the agent signature (alg must match cnf.jwk's algorithm)
     sig_iat, nonce = sig_header.get("iat"), sig_header.get("nonce")
     if (
-        sig_header.get("alg") != "EdDSA"
+        sig_header.get("alg") != KEY_ALG_TO_JWS[ag_alg]
         or sig_header.get("typ") != "colophon-sig"
         or "crit" in sig_header
         or not isinstance(nonce, str)
@@ -945,7 +1029,7 @@ def _verify(raw: bytes, arrival: Arrival) -> tuple[dict, dict]:
         or sig_iat > min(claims["exp"], t_arr + SKEW)
     ):
         raise Fail("signature_invalid")
-    if not jws_check(sh, b64u(payload), ss, public):
+    if not jws_check(sh, b64u(payload), ss, public, ag_alg):
         raise Fail("signature_invalid")
 
     # 20. addressed to this mailbox
@@ -972,6 +1056,308 @@ def _verify(raw: bytes, arrival: Arrival) -> tuple[dict, dict]:
         "cred": sha256(credential.encode("ascii")),
     }
     return agent, properties
+
+
+# ---------------------------------------------------------------- deterministic vector signers
+
+# Pure-Python deterministic RFC 6979 (P-384 / ES384) and FIPS 204 (ML-DSA-44 / ML-DSA-65)
+# signers used ONLY to keep reference/vectors.json reproducible byte for byte across runs.
+# Verification above uses cryptography's OpenSSL backend.
+
+_P384_P = (
+    0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEFFFFFFFF0000000000000000FFFFFFFF
+)
+_P384_A = _P384_P - 3
+_P384_GX = (
+    0xAA87CA22BE8B05378EB1C71EF320AD746E1D3B628BA79B9859F741E082542A385502F25DBF55296C3A545E3872760AB7
+)
+_P384_GY = (
+    0x3617DE4A96262C6F5D9E98BF9292DC29F8F41DBD289A147CE9DA3113B5F0B8C00A60B1CE1D7E819D7A431D7C90EA0E5F
+)
+
+
+def _p384_add(p1: tuple[int, int] | None, p2: tuple[int, int] | None) -> tuple[int, int] | None:
+    if p1 is None:
+        return p2
+    if p2 is None:
+        return p1
+    x1, y1 = p1
+    x2, y2 = p2
+    if x1 == x2:
+        if (y1 + y2) % _P384_P == 0:
+            return None
+        lam = (3 * x1 * x1 + _P384_A) * pow(2 * y1, _P384_P - 2, _P384_P) % _P384_P
+    else:
+        lam = (y2 - y1) * pow(x2 - x1, _P384_P - 2, _P384_P) % _P384_P
+    x3 = (lam * lam - x1 - x2) % _P384_P
+    y3 = (lam * (x1 - x3) - y1) % _P384_P
+    return (x3, y3)
+
+
+def _p384_mul(k: int, p: tuple[int, int] = (_P384_GX, _P384_GY)) -> tuple[int, int] | None:
+    out: tuple[int, int] | None = None
+    cur: tuple[int, int] | None = p
+    while k:
+        if k & 1:
+            out = _p384_add(out, cur)
+        cur = _p384_add(cur, cur)
+        k >>= 1
+    return out
+
+
+class _DetP384Key:
+    """Deterministic RFC 6979 ES384 key for reproducible test vectors."""
+
+    def __init__(self, label: str) -> None:
+        raw = int.from_bytes(hashlib.sha384(f"colophon-v0 p384 test key {label}".encode()).digest(), "big")
+        self.d = raw % (P384_N - 1) + 1
+        ec_pub = ec.derive_private_key(self.d, ec.SECP384R1()).public_key()
+        self.public_bytes = ec_pub.public_bytes(Encoding.X962, PublicFormat.UncompressedPoint)
+        self.alg = "es384"
+        self.jws_alg = "ES384"
+
+    def public_jwk(self) -> dict[str, str]:
+        return {
+            "crv": "P-384",
+            "kty": "EC",
+            "x": b64u(self.public_bytes[1:49]),
+            "y": b64u(self.public_bytes[49:97]),
+        }
+
+    def sign(self, data: bytes) -> bytes:
+        h1 = hashlib.sha384(data).digest()
+        z = int.from_bytes(h1, "big")
+        bx = self.d.to_bytes(48, "big") + (z % P384_N).to_bytes(48, "big")
+        v = b"\x01" * 48
+        k_mac = b"\x00" * 48
+        k_mac = hmac.new(k_mac, v + b"\x00" + bx, hashlib.sha384).digest()
+        v = hmac.new(k_mac, v, hashlib.sha384).digest()
+        k_mac = hmac.new(k_mac, v + b"\x01" + bx, hashlib.sha384).digest()
+        v = hmac.new(k_mac, v, hashlib.sha384).digest()
+        while True:
+            v = hmac.new(k_mac, v, hashlib.sha384).digest()
+            k = int.from_bytes(v, "big")
+            if 1 <= k < P384_N:
+                pt = _p384_mul(k)
+                assert pt is not None
+                r = pt[0] % P384_N
+                if r != 0:
+                    s = pow(k, P384_N - 2, P384_N) * (z + r * self.d) % P384_N
+                    if s != 0:
+                        return r.to_bytes(48, "big") + s.to_bytes(48, "big")
+            k_mac = hmac.new(k_mac, v + b"\x00", hashlib.sha384).digest()
+            v = hmac.new(k_mac, v, hashlib.sha384).digest()
+
+
+_MLQ = 8380417
+_MLZETAS = [pow(1753, int(f"{i:08b}"[::-1], 2), _MLQ) for i in range(256)]
+_MLINV256 = pow(256, _MLQ - 2, _MLQ)
+_MLPARAMS = {
+    "mldsa44": (4, 4, 2, 39, 78, 1 << 17, (_MLQ - 1) // 88, 80, 32),
+    "mldsa65": (6, 5, 4, 49, 196, 1 << 19, (_MLQ - 1) // 32, 55, 48),
+}
+
+
+def _ml_ntt(w: list[int]) -> list[int]:
+    a, m, length = list(w), 0, 128
+    while length >= 1:
+        start = 0
+        while start < 256:
+            m += 1
+            z = _MLZETAS[m]
+            for j in range(start, start + length):
+                t = (z * a[j + length]) % _MLQ
+                a[j + length] = (a[j] - t) % _MLQ
+                a[j] = (a[j] + t) % _MLQ
+            start += 2 * length
+        length >>= 1
+    return a
+
+
+def _ml_inv_ntt(w: list[int]) -> list[int]:
+    a, m, length = list(w), 256, 1
+    while length < 256:
+        start = 0
+        while start < 256:
+            m -= 1
+            z = -_MLZETAS[m] % _MLQ
+            for j in range(start, start + length):
+                t = a[j]
+                a[j] = (t + a[j + length]) % _MLQ
+                a[j + length] = (z * (t - a[j + length])) % _MLQ
+            start += 2 * length
+        length <<= 1
+    return [(x * _MLINV256) % _MLQ for x in a]
+
+
+def _ml_add(a: list[int], b: list[int]) -> list[int]:
+    return [(x + y) % _MLQ for x, y in zip(a, b, strict=True)]
+
+
+def _ml_mul(a: list[int], b: list[int]) -> list[int]:
+    return [(x * y) % _MLQ for x, y in zip(a, b, strict=True)]
+
+
+def _ml_center(x: int) -> int:
+    x %= _MLQ
+    return x - _MLQ if x > _MLQ // 2 else x
+
+
+def _ml_inf_norm(vec: list[list[int]]) -> int:
+    return max(abs(_ml_center(c)) for poly in vec for c in poly)
+
+
+def _ml_decompose(r: int, gamma2: int) -> tuple[int, int]:
+    r %= _MLQ
+    two_g2 = 2 * gamma2
+    r0 = r % two_g2
+    if r0 > gamma2:
+        r0 -= two_g2
+    if r - r0 == _MLQ - 1:
+        return 0, r0 - 1
+    return (r - r0) // two_g2, r0
+
+
+def _ml_pack(coeffs: list[int], bits: int) -> bytes:
+    acc, mask = 0, (1 << bits) - 1
+    for i, c in enumerate(coeffs):
+        acc |= (c & mask) << (i * bits)
+    return acc.to_bytes((len(coeffs) * bits) // 8, "little")
+
+
+def _ml_rej_ntt(rho: bytes, r_idx: int, s_idx: int) -> list[int]:
+    stream = hashlib.shake_128(rho + bytes([s_idx, r_idx])).digest(1024)
+    out: list[int] = []
+    pos = 0
+    while len(out) < 256:
+        val = stream[pos] | (stream[pos + 1] << 8) | ((stream[pos + 2] & 0x7F) << 16)
+        pos += 3
+        if val < _MLQ:
+            out.append(val)
+    return out
+
+
+def _ml_rej_bounded(rho_prime: bytes, nonce: int, eta: int) -> list[int]:
+    stream = hashlib.shake_256(rho_prime + nonce.to_bytes(2, "little")).digest(512)
+    out: list[int] = []
+    for byte in stream:
+        for nib in (byte & 0x0F, byte >> 4):
+            if eta == 2 and nib < 15:
+                out.append((2 - (nib % 5)) % _MLQ)
+            elif eta == 4 and nib < 9:
+                out.append((4 - nib) % _MLQ)
+            if len(out) == 256:
+                return out
+    raise AssertionError("not enough bytes")
+
+
+class _DetMLDSAKey:
+    """Deterministic FIPS 204 ML-DSA key (rnd = 0^32, ctx = empty) for reproducible test vectors."""
+
+    def __init__(self, alg: str, label: str) -> None:
+        self.alg = alg
+        self.jws_alg = KEY_ALG_TO_JWS[alg]
+        self.seed = hashlib.sha256(f"colophon-v0 {alg} test key {label}".encode()).digest()
+        k, l_dim, eta, *_ = _MLPARAMS[alg]
+        expanded = hashlib.shake_256(self.seed + bytes([k, l_dim])).digest(128)
+        rho, rho_prime, self._k_key = expanded[:32], expanded[32:96], expanded[96:128]
+        self._a_hat = [[_ml_rej_ntt(rho, i, j) for j in range(l_dim)] for i in range(k)]
+        s1 = [_ml_rej_bounded(rho_prime, r, eta) for r in range(l_dim)]
+        s2 = [_ml_rej_bounded(rho_prime, l_dim + r, eta) for r in range(k)]
+        self._s1_hat = [_ml_ntt(poly) for poly in s1]
+        self._s2_hat = [_ml_ntt(poly) for poly in s2]
+        t = []
+        for i in range(k):
+            acc = [0] * 256
+            for j in range(l_dim):
+                acc = _ml_add(acc, _ml_mul(self._a_hat[i][j], self._s1_hat[j]))
+            t.append(_ml_add(_ml_inv_ntt(acc), s2[i]))
+        t1, t0 = [], []
+        for poly in t:
+            p1, p0 = [], []
+            for r in poly:
+                r %= _MLQ
+                r0 = r & ((1 << 13) - 1)
+                if r0 > (1 << 12):
+                    r0 -= 1 << 13
+                p1.append((r - r0) >> 13)
+                p0.append(r0 % _MLQ)
+            t1.append(p1)
+            t0.append(p0)
+        self._t0_hat = [_ml_ntt(poly) for poly in t0]
+        self.public_bytes = rho + b"".join(_ml_pack(poly, 10) for poly in t1)
+        self._tr = hashlib.shake_256(self.public_bytes).digest(64)
+
+    def public_jwk(self) -> dict[str, str]:
+        return {"alg": self.jws_alg, "kty": "AKP", "pub": b64u(self.public_bytes)}
+
+    def sign(self, data: bytes) -> bytes:
+        k, l_dim, _, tau, beta, gamma1, gamma2, omega, lam = _MLPARAMS[self.alg]
+        mu = hashlib.shake_256(self._tr + b"\x00\x00" + data).digest(64)
+        rho_pp = hashlib.shake_256(self._k_key + bytes(32) + mu).digest(64)
+        w1_bits = 6 if gamma2 == (_MLQ - 1) // 88 else 4
+        z_bits = 18 if gamma1 == (1 << 17) else 20
+        z_nbytes, z_mask = 32 * z_bits, (1 << z_bits) - 1
+        kappa = 0
+        while True:
+            y = []
+            for r in range(l_dim):
+                raw = hashlib.shake_256(rho_pp + (kappa + r).to_bytes(2, "little")).digest(z_nbytes)
+                val = int.from_bytes(raw, "little")
+                y.append([(gamma1 - ((val >> (i * z_bits)) & z_mask)) % _MLQ for i in range(256)])
+            kappa += l_dim
+            y_hat = [_ml_ntt(poly) for poly in y]
+            w = []
+            for i in range(k):
+                acc = [0] * 256
+                for j in range(l_dim):
+                    acc = _ml_add(acc, _ml_mul(self._a_hat[i][j], y_hat[j]))
+                w.append(_ml_inv_ntt(acc))
+            w1 = [[_ml_decompose(c, gamma2)[0] for c in poly] for poly in w]
+            c_tilde = hashlib.shake_256(mu + b"".join(_ml_pack(p, w1_bits) for p in w1)).digest(lam)
+            stream = hashlib.shake_256(c_tilde).digest(512)
+            signs, c_poly, pos = int.from_bytes(stream[:8], "little"), [0] * 256, 8
+            for i in range(256 - tau, 256):
+                while stream[pos] > i:
+                    pos += 1
+                j = stream[pos]
+                pos += 1
+                c_poly[i] = c_poly[j]
+                c_poly[j] = (_MLQ - 1) if (signs & 1) else 1
+                signs >>= 1
+            c_hat = _ml_ntt(c_poly)
+            cs1 = [_ml_inv_ntt(_ml_mul(c_hat, self._s1_hat[j])) for j in range(l_dim)]
+            z = [_ml_add(y[j], cs1[j]) for j in range(l_dim)]
+            if _ml_inf_norm(z) >= gamma1 - beta:
+                continue
+            cs2 = [_ml_inv_ntt(_ml_mul(c_hat, self._s2_hat[i])) for i in range(k)]
+            r0 = [[_ml_decompose((w[i][j] - cs2[i][j]) % _MLQ, gamma2)[1] for j in range(256)] for i in range(k)]
+            if _ml_inf_norm(r0) >= gamma2 - beta:
+                continue
+            ct0 = [_ml_inv_ntt(_ml_mul(c_hat, self._t0_hat[i])) for i in range(k)]
+            if _ml_inf_norm(ct0) >= gamma2:
+                continue
+            hints: list[list[int]] = []
+            total_ones = 0
+            for i in range(k):
+                row = []
+                for j in range(256):
+                    r_val = (w[i][j] - cs2[i][j]) % _MLQ
+                    if _ml_decompose(r_val, gamma2)[0] != _ml_decompose((r_val + ct0[i][j]) % _MLQ, gamma2)[0]:
+                        row.append(j)
+                total_ones += len(row)
+                hints.append(row)
+            if total_ones > omega:
+                continue
+            z_packed = b"".join(_ml_pack([gamma1 - _ml_center(c) for c in p], z_bits) for p in z)
+            h_buf = bytearray(omega + k)
+            idx = 0
+            for i, row in enumerate(hints):
+                for p_idx in row:
+                    h_buf[idx] = p_idx
+                    idx += 1
+                h_buf[omega + i] = idx
+            return c_tilde + z_packed + bytes(h_buf)
 
 
 # ---------------------------------------------------------------- the draft's example
@@ -1384,8 +1770,13 @@ def vectors() -> list[Case]:
             "malformed",
         ),
         one(
-            "credential over 2,048 octets",
-            signed(example_claims(**{"example.com:pad": "x" * 1200})),
+            "credential over 10,240 octets",
+            signed(example_claims(**{"example.com:pad": "x" * 7800})),
+            "malformed",
+        ),
+        one(
+            "Colophon-Signature over 16,384 octets",
+            edit(b"Colophon-Signature: v=0;", b"Colophon-Signature: v=0; x=" + b"a" * 16000 + b";"),
             "malformed",
         ),
         one("escaped surrogate in sub", signed(credential=credential_with_payload(surrogate)), "malformed"),
@@ -1622,6 +2013,239 @@ def vectors() -> list[Case]:
             envelope_recipient="x@bistro.example",
         ),
         one("replay store unavailable", raw, "replay_unchecked", replay_store_available=False),
+        # algorithm agility: ES384 (P-384), ML-DSA-44 and ML-DSA-65 (§4.1, §5.1, §6.5)
+        *_pqc_vectors(unsigned, edit),
+    ]
+
+
+def _pqc_vectors(
+    unsigned: bytes, edit: Callable[[bytes, bytes, bytes], bytes]
+) -> list[Case]:
+    es_dom = _DetP384Key("domain acme.example s1")
+    es_ag = _DetP384Key("agent maple-tiger-27")
+    m44_dom = _DetMLDSAKey("mldsa44", "domain acme.example s1")
+    m44_ag = _DetMLDSAKey("mldsa44", "agent maple-tiger-27")
+    m65_dom = _DetMLDSAKey("mldsa65", "domain acme.example s1")
+    m65_ag = _DetMLDSAKey("mldsa65", "agent maple-tiger-27")
+
+    def build_alg(
+        dom: _DetP384Key | _DetMLDSAKey,
+        ag: _DetP384Key | _DetMLDSAKey,
+        *,
+        cred_alg: str | None = None,
+        sig_alg: str | None = None,
+        cnf_jwk: dict | None = None,
+        ag_signer: SigningKey | None = None,
+    ) -> tuple[bytes, str]:
+        c_dict = example_claims(cnf={"jwk": cnf_jwk if cnf_jwk is not None else ag.public_jwk()})
+        cred = issue_credential(dom, "s1", c_dict, alg=cred_alg or dom.jws_alg)
+        msg = sign(
+            unsigned,
+            cred,
+            ag_signer or ag,
+            iat=SIGNED,
+            nonce=EXAMPLE_NONCE,
+            strict=False,
+            alg=sig_alg or ag.jws_alg,
+        )
+        return msg, dns_record(dom.public_bytes, dom.alg)
+
+    def case(name: str, data: bytes, want: str, rec: str | list[str]) -> Case:
+        records = [rec] if isinstance(rec, str) else rec
+        return (name, data, [({"dns": {DNS_NAME: records}}, want)])
+
+    es_msg, es_rec = build_alg(es_dom, es_ag)
+    m44_msg, m44_rec = build_alg(m44_dom, m44_ag)
+    m65_msg, m65_rec = build_alg(m65_dom, m65_ag)
+    mix_m65_es_msg, mix_m65_es_rec = build_alg(m65_dom, es_ag)
+    mix_es_m44_msg, mix_es_m44_rec = build_alg(es_dom, m44_ag)
+
+    # Crafted bad keys / signatures for ES384 and ML-DSA
+    es_compressed = ec.EllipticCurvePublicKey.from_encoded_point(
+        ec.SECP384R1(), es_dom.public_bytes
+    ).public_bytes(Encoding.X962, PublicFormat.CompressedPoint)
+    es_off_curve = bytearray(es_dom.public_bytes)
+    es_off_curve[-1] ^= 1
+    es_der_signer = Crafted(
+        lambda data: encode_dss_signature(
+            int.from_bytes(es_ag.sign(data)[:48], "big"),
+            int.from_bytes(es_ag.sign(data)[48:], "big"),
+        )
+    )
+    es_zero_r = Crafted(lambda data: bytes(48) + es_ag.sign(data)[48:])
+    m65_tampered_cred_dom = Crafted(
+        lambda data: bytes([m65_dom.sign(data)[0] ^ 1]) + m65_dom.sign(data)[1:]
+    )
+    m65_bad_cred_msg, _ = build_alg(
+        m65_dom,
+        m65_ag,
+        ag_signer=m65_ag,
+    )
+    # Build a message whose credential signature has 1 bit flipped
+    m65_bad_cred = issue_credential(
+        m65_tampered_cred_dom,
+        "s1",
+        example_claims(cnf={"jwk": m65_ag.public_jwk()}),
+        alg="ML-DSA-65",
+    )
+    m65_bad_cred_msg = sign(
+        unsigned, m65_bad_cred, m65_ag, iat=SIGNED, nonce=EXAMPLE_NONCE, strict=False, alg="ML-DSA-65"
+    )
+
+    return [
+        # valid algorithms and mixed combinations
+        case("ES384 domain and agent keys", es_msg, "verified", es_rec),
+        case("ML-DSA-44 domain and agent keys", m44_msg, "verified", m44_rec),
+        case("ML-DSA-65 domain and agent keys", m65_msg, "verified", m65_rec),
+        case("ML-DSA-65 domain key with ES384 agent key", mix_m65_es_msg, "verified", mix_m65_es_rec),
+        case("ES384 domain key with ML-DSA-44 agent key", mix_es_m44_msg, "verified", mix_es_m44_rec),
+        # revocation for each new algorithm
+        case("ES384 record with empty p=", es_msg, "key_revoked", "v=COLOPHON0; k=es384; p="),
+        case("ML-DSA-44 record with empty p=", m44_msg, "key_revoked", "v=COLOPHON0; k=mldsa44; p="),
+        case("ML-DSA-65 record with empty p=", m65_msg, "key_revoked", "v=COLOPHON0; k=mldsa65; p="),
+        # invalid DNS keys
+        case(
+            "ES384 domain key in compressed form (49 octets, not 97)",
+            es_msg,
+            "key_not_found",
+            dns_record(es_compressed, "es384"),
+        ),
+        case(
+            "ES384 domain key not on curve P-384",
+            es_msg,
+            "key_not_found",
+            dns_record(bytes(es_off_curve), "es384"),
+        ),
+        case(
+            "ML-DSA-44 domain key of 1,311 octets",
+            m44_msg,
+            "key_not_found",
+            dns_record(m44_dom.public_bytes[:-1], "mldsa44"),
+        ),
+        case(
+            "ML-DSA-65 domain key of 1,951 octets",
+            m65_msg,
+            "key_not_found",
+            dns_record(m65_dom.public_bytes[:-1], "mldsa65"),
+        ),
+        # algorithm confusion and tampered signatures
+        case(
+            "credential alg EdDSA against ES384 DNS key",
+            signed(),
+            "credential_invalid",
+            es_rec,
+        ),
+        case(
+            "credential alg ML-DSA-44 against ML-DSA-65 DNS key",
+            m44_msg,
+            "credential_invalid",
+            m65_rec,
+        ),
+        case(
+            "credential alg ES384 against Ed25519 DNS key",
+            es_msg,
+            "credential_invalid",
+            dns_record(DOMAIN_KEY),
+        ),
+        case(
+            "unsupported credential alg RS256",
+            build_alg(es_dom, es_ag, cred_alg="RS256")[0],
+            "credential_invalid",
+            es_rec,
+        ),
+        case(
+            "ES384 agent key with signature alg EdDSA",
+            build_alg(es_dom, es_ag, sig_alg="EdDSA")[0],
+            "signature_invalid",
+            es_rec,
+        ),
+        case(
+            "ML-DSA-65 agent key with signature alg ML-DSA-44",
+            build_alg(m65_dom, m65_ag, sig_alg="ML-DSA-44")[0],
+            "signature_invalid",
+            m65_rec,
+        ),
+        case(
+            "ML-DSA-65 credential with tampered signature",
+            m65_bad_cred_msg,
+            "credential_invalid",
+            m65_rec,
+        ),
+        case(
+            "ML-DSA-65 agent signature with tampered body",
+            edit(b"for 2 this", b"for 4 this", m65_msg),
+            "signature_invalid",
+            m65_rec,
+        ),
+        case(
+            "ES384 agent signature with tampered body",
+            edit(b"for 2 this", b"for 4 this", es_msg),
+            "signature_invalid",
+            es_rec,
+        ),
+        # cnf.jwk validation and signature encoding edge cases
+        case(
+            "ES384 agent key off curve in cnf.jwk",
+            build_alg(
+                es_dom,
+                es_ag,
+                cnf_jwk={
+                    "crv": "P-384",
+                    "kty": "EC",
+                    "x": b64u(bytes(es_off_curve)[1:49]),
+                    "y": b64u(bytes(es_off_curve)[49:97]),
+                },
+            )[0],
+            "credential_invalid",
+            es_rec,
+        ),
+        case(
+            "ES384 agent key with 47-octet x in cnf.jwk",
+            build_alg(
+                es_dom,
+                es_ag,
+                cnf_jwk={
+                    "crv": "P-384",
+                    "kty": "EC",
+                    "x": b64u(es_ag.public_bytes[2:49]),
+                    "y": b64u(es_ag.public_bytes[49:97]),
+                },
+            )[0],
+            "credential_invalid",
+            es_rec,
+        ),
+        case(
+            "ML-DSA-65 agent key of 1,951 octets in cnf.jwk",
+            build_alg(
+                m65_dom,
+                m65_ag,
+                cnf_jwk={"alg": "ML-DSA-65", "kty": "AKP", "pub": b64u(m65_ag.public_bytes[:-1])},
+            )[0],
+            "credential_invalid",
+            m65_rec,
+        ),
+        case(
+            "AKP agent key with unsupported alg ML-DSA-87 in cnf.jwk",
+            build_alg(
+                m65_dom,
+                m65_ag,
+                cnf_jwk={"alg": "ML-DSA-87", "kty": "AKP", "pub": b64u(m65_ag.public_bytes)},
+            )[0],
+            "credential_invalid",
+            m65_rec,
+        ),
+        case(
+            "ES384 signature in ASN.1 DER instead of 96-octet r||s",
+            build_alg(es_dom, es_ag, ag_signer=es_der_signer)[0],
+            "signature_invalid",
+            es_rec,
+        ),
+        case(
+            "ES384 signature with r = 0",
+            build_alg(es_dom, es_ag, ag_signer=es_zero_r)[0],
+            "signature_invalid",
+            es_rec,
+        ),
     ]
 
 

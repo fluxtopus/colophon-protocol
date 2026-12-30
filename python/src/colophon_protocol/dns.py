@@ -9,6 +9,7 @@ from collections import Counter, OrderedDict
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 
+from colophon_protocol._algorithms import PublicKey
 from colophon_protocol.aio import AsyncTxtResolver
 from colophon_protocol.blocking import TxtResolver
 from colophon_protocol.errors import DnsError, DnsLimited
@@ -114,7 +115,7 @@ class _GuardState:
                     del self.in_flight[query.host]
         if answer is None and not miss:
             return
-        usable = answer is not None and isinstance(select_domain_key(answer), bytes)
+        usable = answer is not None and isinstance(select_domain_key(answer), PublicKey)
         with self.lock:
             if answer is not None:
                 ttl = answer.ttl if answer.ttl is not None else NEGATIVE_TTL

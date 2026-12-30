@@ -2,7 +2,7 @@
 
 Sign and verify [Colophon v0](https://github.com/fluxtopus/colophon-protocol/blob/main/colophon-v0.md) agent signatures on email.
 
-> **Draft.** This package implements draft v0-07 of a specification that is still changing.
+> **Draft.** This package implements draft v0-08 of a specification that is still changing.
 > Its API, its verdicts and the wire format may all change before v0 final, so a deployment
 > must be ready to follow a later draft and release.
 
@@ -15,11 +15,13 @@ Sign and verify [Colophon v0](https://github.com/fluxtopus/colophon-protocol/blo
   limits checked before anything is decoded. The few regular expressions on message input run
   in linear time. Body canonicalisation works on whole buffers in C, using memory under 8 times
   the body. Work is still linear in the message size, so cap that size before calling `verify`.
-- Ed25519 is checked as §6.5 makes it exact: keys in canonical form and not of small order,
-  S < L, R not of small order, and the equation without the cofactor.
-- One runtime dependency, [`cryptography`](https://cryptography.io). Live DNS uses
+- Supports NIST FIPS 204 post-quantum signatures (**ML-DSA-65** as the default for new keys,
+  plus **ML-DSA-44** via RFC 9964 `AKP` JWKs), compact classical **ES384** (NIST P-384), and
+  backward-compatible **Ed25519** (`EdDSA`) with strict §6.5 validation and algorithm binding.
+- One runtime dependency, [`cryptography`](https://cryptography.io) (`>=48`, using OpenSSL's
+  native ML-DSA and P-384 implementations). Live DNS uses
   [`dnspython`](https://www.dnspython.org) through the optional `dns` extra.
-- It scores 134/134 on the [conformance vectors](https://github.com/fluxtopus/colophon-protocol/blob/main/conformance/README.md), for verdicts and for
+- It scores 162/162 on the [conformance vectors](https://github.com/fluxtopus/colophon-protocol/blob/main/conformance/README.md), for verdicts and for
   the §7.8 `Authentication-Results` report, and reproduces the spec's worked example (Appendix A)
   byte for byte.
 
@@ -255,17 +257,22 @@ credential to each agent key (§5). The agent signs each message it sends (§6).
 from colophon_protocol import AgentKey, DomainKey, Issuer, Named, sign
 from colophon_protocol.compose import compose_message
 
-# Once per domain: a domain key and its DNS record.
+# Once per domain: a domain key (ML-DSA-65 by default) and its DNS record.
 issuer = Issuer(host="acme.example", selector="s1", key=DomainKey.generate())
-print(issuer.dns_name, "TXT", issuer.dns_record)
-# s1._colophon.acme.example TXT v=COLOPHON0; k=ed25519; p=...
+print(issuer.dns_name, "TXT", issuer.dns_record_chunks)
+# s1._colophon.acme.example TXT ("v=COLOPHON0; k=mldsa65; p=...", ...)
+
+# Emergency revocation (empty p=), even without loading the compromised private key:
+from colophon_protocol import revoked_dns_record
+
+print(revoked_dns_record("mldsa65"))  # v=COLOPHON0; k=mldsa65; p=
 
 # Once a day or so: a credential for the agent's key, for at most 24 hours (§5.1).
 agent_key = AgentKey.generate()
 credential = issuer.issue(
     sub="ag_7Hq2",
     address="booking-agent@acme.example",
-    agent_key=agent_key.public_bytes,
+    agent_key=agent_key.public_key,
     issued_at=now,
     principal=Named("Maria Ortiz"),  # or Withheld() (the default), or Pseudonymous(...)
     scope="Book a table for four on Friday",
@@ -306,8 +313,10 @@ header-survival test (§15, issue 1) found the header intact at an email provide
 service, Gmail (Google Workspace) and Fastmail, and through a Cloudflare Email Routing forward to
 Gmail. Other mail systems have not been tested.
 
-Keys are Ed25519. `DomainKey.private_jwk()` and `DomainKey.from_jwk()` store and load them;
-keep private keys in a secret store, never in the repository or in logs.
+`DomainKey.generate()` and `AgentKey.generate()` default to `Algorithm.MLDSA65` (pass
+`algorithm="mldsa44"`, `"es384"`, or `"ed25519"` to choose another). `DomainKey.private_jwk()`
+and `DomainKey.from_jwk()` store and load all four algorithms (RFC 9964 `AKP`, RFC 7518 `EC`, and
+RFC 8037 `OKP`); keep private keys in a secret store, never in the repository or in logs.
 
 ## Command line
 
@@ -315,10 +324,11 @@ The package installs `colophon-protocol`. Every command takes `--json`; exit sta
 success, 1 for a message that did not verify and 2 for a usage error.
 
 ```
-colophon-protocol keygen --role domain --out domain.jwk      # written with mode 0600
+colophon-protocol keygen --role domain --algorithm mldsa65 --out domain.jwk  # mode 0600
 colophon-protocol dns --key domain.jwk --host acme.example --selector s1
+colophon-protocol dns --revoke --algorithm mldsa65 --host acme.example --selector s1
 colophon-protocol check acme.example s1                      # live DNS: what a verifier finds
-colophon-protocol keygen --role agent --out agent.jwk
+colophon-protocol keygen --role agent --algorithm mldsa65 --out agent.jwk
 colophon-protocol issue --domain-key domain.jwk --host acme.example --selector s1 \
     --sub ag_7Hq2 --address booking-agent@acme.example --agent-key agent.jwk \
     --principal named:"Maria Ortiz" --out cred.jwt

@@ -9,11 +9,13 @@ from dataclasses import dataclass, field
 from typing import ClassVar, Literal
 
 from colophon_protocol._addresses import AddressError, canonical_addr_spec
+from colophon_protocol._algorithms import Algorithm
 from colophon_protocol._codec import ascii_lower, jcs
 from colophon_protocol.authres import colophon_resinfo
 
 __all__ = [
     "Agent",
+    "Algorithm",
     "DnsFailure",
     "KeyQuery",
     "Named",
@@ -109,7 +111,9 @@ class Agent:
     principal: Principal
     scope: str | None
     key_thumbprint: str
-    """RFC 7638 JWK thumbprint (SHA-256, base64url) of the agent key."""
+    """RFC 7638 / RFC 8037 / RFC 9964 JWK thumbprint (SHA-256, base64url) of the agent key."""
+    key_algorithm: Algorithm = Algorithm.ED25519
+    """The signature algorithm of the agent key."""
 
     def to_json(self) -> dict[str, object]:
         out: dict[str, object] = {
@@ -118,6 +122,7 @@ class Agent:
             "from": self.address,
             "principal": self.principal.to_json(),
             "key_thumbprint": self.key_thumbprint,
+            "key_algorithm": self.key_algorithm.value,
         }
         if self.scope is not None:
             out["scope"] = self.scope
@@ -135,12 +140,14 @@ class Verified:
     """Base64url of the SHA-256 of the credential ``c``, as carried: the signing input's
     ``credential`` member (§6.3), reported as ``header.cred`` (§7.8)."""
     domain_key: bytes = field(repr=False)
-    """The raw Ed25519 domain key. §9: keep it beside the message if proof is needed later."""
+    """The raw domain public key. §9: keep it beside the message if proof is needed later."""
     credential_issued_at: int
     credential_expires_at: int
     signed_at: int
     """The signature's ``iat``. Advisory: the signer's clock, checked only against arrival."""
     nonce: str
+    domain_algorithm: Algorithm = Algorithm.ED25519
+    """The signature algorithm of the domain key."""
 
     verified: ClassVar[Literal[True]] = True
     reason: ClassVar[None] = None
@@ -150,6 +157,7 @@ class Verified:
             "verdict": "verified",
             "agent": self.agent.to_json(),
             "selector": self.selector,
+            "domain_algorithm": self.domain_algorithm.value,
             "credential_hash": self.credential_hash,
             "credential_issued_at": self.credential_issued_at,
             "credential_expires_at": self.credential_expires_at,

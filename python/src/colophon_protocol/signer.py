@@ -8,7 +8,7 @@ from colophon_protocol import _carriage, _mime, _signing_input
 from colophon_protocol._codec import b64url_encode, jcs
 from colophon_protocol._fail import Fail
 from colophon_protocol._grammar import is_nonce
-from colophon_protocol._jose import sign_ed25519
+from colophon_protocol._jose import sign_jws
 from colophon_protocol.errors import SigningError
 from colophon_protocol.issuer import Credential
 from colophon_protocol.keys import AgentKey
@@ -41,7 +41,10 @@ def sign(
     reject the result for anything in the sender's hands.
     """
     cred = credential if isinstance(credential, Credential) else _parse(credential)
-    if agent_key.public_bytes != cred.agent_public_key:
+    if (
+        agent_key.algorithm is not cred.agent_algorithm
+        or agent_key.public_bytes != cred.agent_public_key
+    ):
         raise SigningError("the agent key is not the key the credential certifies")
     if type(signed_at) is not int:
         raise SigningError("signed_at is an integer, Unix seconds")
@@ -71,12 +74,19 @@ def sign(
         payload = jcs(_signing_input.build(entity, _mime.layout(entity), cred.token))
     except Fail as failed:
         raise SigningError(failed.detail or failed.reason.value, failed.reason.value) from None
-    header = {"alg": "EdDSA", "iat": signed_at, "nonce": nonce, "typ": "colophon-sig"}
-    signing_input, signature = sign_ed25519(agent_key.private_key, header, payload)
+    header = {
+        "alg": agent_key.algorithm.jws_alg,
+        "iat": signed_at,
+        "nonce": nonce,
+        "typ": "colophon-sig",
+    }
+    signing_input, signature = sign_jws(agent_key.algorithm, agent_key.private_key, header, payload)
     detached = f"{signing_input.partition('.')[0]}..{signature}"
     value = _carriage.header_value(cred.token, detached)
     if len(value) > _carriage.MAX_HEADER_BYTES:
-        raise SigningError("the signature header is over 2560 octets (§6.2)", "malformed")
+        raise SigningError(
+            f"the signature header is over {_carriage.MAX_HEADER_BYTES} octets (§6.2)", "malformed"
+        )
     return _carriage.attach(bytes(message), cred.token, detached)
 
 

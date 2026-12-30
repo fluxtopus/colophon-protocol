@@ -193,7 +193,7 @@ wheels = [
 
 [[package]]
 name = "colophon-protocol"
-version = "0.1.0"
+version = "0.2.0"
 source = { editable = "." }
 dependencies = [
     { name = "cryptography" },
@@ -219,7 +219,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
-    { name = "cryptography", specifier = ">=42" },
+    { name = "cryptography", specifier = ">=48" },
     { name = "dnspython", marker = "extra == 'dns'", specifier = ">=2.6" },
 ]
 provides-extras = ["dns"]

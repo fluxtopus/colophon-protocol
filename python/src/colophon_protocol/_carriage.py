@@ -14,8 +14,8 @@ from colophon_protocol._mime import Entity, Field, count_fields, field_text
 from colophon_protocol.model import Reason
 
 HEADER_NAME = "Colophon-Signature"
-MAX_HEADER_BYTES = 2560
-MAX_CREDENTIAL_BYTES = 2048
+MAX_HEADER_BYTES = 16384
+MAX_CREDENTIAL_BYTES = 10240
 _LOWER_NAME = HEADER_NAME.lower()
 
 

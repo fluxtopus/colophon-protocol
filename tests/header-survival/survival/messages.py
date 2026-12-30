@@ -201,28 +201,42 @@ def build(
 
 
 def _at_cap(raw: bytes, keys: Keys, common: dict, recipient: str, selector: str) -> Built:
-    """The cap message: every variable field at its limit, padded to exactly 2,560 octets.
+    """The cap message: every variable field at its limit, padded to exactly MAX_HEADER_BYTES.
 
-    With the credential at its own cap of 2,048 octets, a signature tag with only the four
-    members of section 6.5 is at most 254 octets, so the value stops near 2,310. The header cap
-    is reached only through members the verifier ignores. The padding claim takes the credential
-    to 2,048, then an extension member in the signature's protected header, together with the
-    nonce's length (16 to 64), takes the whitespace-removed value to 2,560 exactly."""
+    The padding claim takes the credential to MAX_CREDENTIAL_BYTES, then an extension member in
+    the signature's protected header, together with the nonce's length (16 to 64), takes the
+    whitespace-removed value to MAX_HEADER_BYTES exactly."""
     principal = {"mode": "named", "name": exact_octets(NAMED_PRINCIPAL, ref.MAX_NAME_BYTES)}
     scope = exact_octets(SCOPE, ref.MAX_SCOPE_BYTES)
-    credential = ""
-    for pad in range(1500):
+    lo, hi = 0, ref.MAX_CREDENTIAL_BYTES
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
         candidate = ref.issue_credential(
-            keys.domain, selector, claims(**common, principal=principal, scope=scope, pad=pad)
+            keys.domain, selector, claims(**common, principal=principal, scope=scope, pad=mid)
         )
-        if len(candidate) > ref.MAX_CREDENTIAL_BYTES:
-            break
-        credential = candidate
+        if len(candidate) <= ref.MAX_CREDENTIAL_BYTES:
+            lo = mid
+        else:
+            hi = mid - 1
+    credential = ref.issue_credential(
+        keys.domain, selector, claims(**common, principal=principal, scope=scope, pad=lo)
+    )
     assert len(credential) <= ref.MAX_CREDENTIAL_BYTES
     # "v=0;c=<c>;b=<b>" with whitespace removed: 9 octets of tags and separators.
     target_b = ref.MAX_HEADER_BYTES - 9 - len(credential)
     base = ref.b64u(secrets.token_bytes(48))
-    for ext in range(600):
+    # Binary search ext so the header approaches target_b, then fine-tune ext and nonce length.
+    lo_e, hi_e = 0, ref.MAX_HEADER_BYTES
+    while lo_e < hi_e:
+        mid = (lo_e + hi_e) // 2
+        hdr = {"alg": "EdDSA", "iat": common["iat"], "nonce": base[:64], "typ": "colophon-sig"}
+        if mid:
+            hdr[PAD_CLAIM] = "0" * mid
+        if len(ref.b64u(ref.jcs(hdr))) + 2 + 86 < target_b:
+            lo_e = mid + 1
+        else:
+            hi_e = mid
+    for ext in range(max(0, lo_e - 64), lo_e + 65):
         for length in range(16, 65):
             header = {
                 "alg": "EdDSA",

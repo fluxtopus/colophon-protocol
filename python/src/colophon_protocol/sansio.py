@@ -21,11 +21,12 @@ from dataclasses import dataclass, field
 from typing import Any, TypeVar
 
 from colophon_protocol import _carriage, _credential, _mime, _signing_input
+from colophon_protocol._algorithms import Algorithm
 from colophon_protocol._codec import b64url_encode, jcs
 from colophon_protocol._credential import Claims
 from colophon_protocol._fail import Fail
 from colophon_protocol._grammar import is_nonce
-from colophon_protocol._jose import CompactJws, parse_compact, verify_ed25519
+from colophon_protocol._jose import CompactJws, parse_compact, verify_jws
 from colophon_protocol._record import select_domain_key
 from colophon_protocol.model import (
     Agent,
@@ -54,6 +55,7 @@ class _AfterStep8:
     sender: str
     host: str
     selector: str
+    cred_algorithm: Algorithm
     credential: str
     cred: CompactJws
     sig: CompactJws
@@ -157,9 +159,11 @@ def _steps_1_to_8(message: bytes, receipt: Receipt) -> NeedKey:
         raise Fail(Reason.MALFORMED, f"JWS: {exc}") from None
 
     # 8. the credential header, and iss
-    selector = _credential.check_header(cred.header, cred.payload, host)
+    selector, cred_algorithm = _credential.check_header(cred.header, cred.payload, host)
 
-    state = _AfterStep8(entity, receipt, sender, host, selector, carried.credential, cred, sig)
+    state = _AfterStep8(
+        entity, receipt, sender, host, selector, cred_algorithm, carried.credential, cred, sig
+    )
     return NeedKey(KeyQuery(selector, host), state)
 
 
@@ -173,13 +177,19 @@ def _steps_9_to_20(s: _AfterStep8, answer: TxtAnswer | DnsFailure) -> NeedReplay
         raise Fail(Reason.DNS_ERROR, "the resolver gave no TxtAnswer")
 
     # 10, 11. the one Colophon record
-    domain_key = select_domain_key(answer)
-    if isinstance(domain_key, Reason):
-        raise Fail(domain_key, f"at {s.selector}._colophon.{s.host}")
+    domain_pub = select_domain_key(answer)
+    if isinstance(domain_pub, Reason):
+        raise Fail(domain_pub, f"at {s.selector}._colophon.{s.host}")
 
-    # 12. the credential's signature
+    # 12. the credential's signature (alg must match the DNS key's k=)
     cred = s.cred
-    if not verify_ed25519(domain_key, cred.signature, cred.header_b64, cred.payload_b64):
+    if domain_pub.algorithm is not s.cred_algorithm or not verify_jws(
+        domain_pub.algorithm,
+        domain_pub.public_bytes,
+        cred.signature,
+        cred.header_b64,
+        cred.payload_b64,
+    ):
         raise Fail(Reason.CREDENTIAL_INVALID, "the credential signature does not verify")
 
     # 13. the claims
@@ -202,7 +212,13 @@ def _steps_9_to_20(s: _AfterStep8, answer: TxtAnswer | DnsFailure) -> NeedReplay
     # 18, 19. the agent signature
     sig = s.sig
     signed_at, nonce = _check_signature_header(sig.header, claims, arrival)
-    if not verify_ed25519(claims.agent_key, sig.signature, sig.header_b64, b64url_encode(payload)):
+    if not verify_jws(
+        claims.agent_algorithm,
+        claims.agent_key,
+        sig.signature,
+        sig.header_b64,
+        b64url_encode(payload),
+    ):
         raise Fail(Reason.SIGNATURE_INVALID, "the agent signature does not verify")
 
     # 20. addressed to this mailbox
@@ -219,11 +235,13 @@ def _steps_9_to_20(s: _AfterStep8, answer: TxtAnswer | DnsFailure) -> NeedReplay
             address=s.sender,
             principal=claims.principal,
             scope=claims.scope,
-            key_thumbprint=_credential.jwk_thumbprint(claims.agent_key),
+            key_thumbprint=_credential.jwk_thumbprint(claims.agent_key, claims.agent_algorithm),
+            key_algorithm=claims.agent_algorithm,
         ),
         selector=s.selector,
         credential_hash=signing_input["credential"],
-        domain_key=domain_key,
+        domain_key=domain_pub.public_bytes,
+        domain_algorithm=domain_pub.algorithm,
         credential_issued_at=claims.issued_at,
         credential_expires_at=claims.expires_at,
         signed_at=signed_at,
@@ -238,8 +256,11 @@ def _check_signature_header(
 ) -> tuple[int, str]:
     """Step 18. Returns (iat, nonce)."""
     iat, nonce = header.get("iat"), header.get("nonce")
-    if header.get("alg") != "EdDSA":
-        raise Fail(Reason.SIGNATURE_INVALID, "signature alg is not EdDSA")
+    if header.get("alg") != claims.agent_algorithm.jws_alg:
+        raise Fail(
+            Reason.SIGNATURE_INVALID,
+            f"signature alg does not match agent key algorithm ({claims.agent_algorithm.jws_alg})",
+        )
     if header.get("typ") != SIGNATURE_TYPE:
         raise Fail(Reason.SIGNATURE_INVALID, f"signature typ is not {SIGNATURE_TYPE}")
     if "crit" in header:
