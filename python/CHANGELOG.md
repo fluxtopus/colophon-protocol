@@ -1,5 +1,47 @@
 # Changelog
 
+## 0.2.0: draft v0-08
+
+Adds post-quantum and classical algorithm agility in response to the December 30, 2026 U.S.
+government follow-up joint statement targeting Ed25519 for accelerated migration to NIST PQC
+standards.
+
+`SPEC_VERSION` is `"v0-08"`. The package scores 162/162 on the v0-08 conformance vectors, for
+verdicts and for the §7.8 resinfo. Existing `ed25519` messages, DNS records, and stored JWKs
+continue to work without change.
+
+### Protocol and verifying
+
+- **Algorithms (§4.1, §5.1, §6.5).** Added NIST FIPS 204 `ML-DSA-65` (`k=mldsa65`, RFC 9964
+  `AKP` JWK), `ML-DSA-44` (`k=mldsa44`), and NIST P-384 `ES384` (`k=es384`, 97-octet uncompressed
+  SEC1 in DNS, `EC` JWK, 96-octet raw `r || s` signatures) alongside backward-compatible
+  `EdDSA` (`k=ed25519`). Domain key and agent key algorithms are independent.
+- **Algorithm binding (§7.2 steps 8, 10–12, 18–19).** Credential `alg` must match the DNS
+  record's `k=` tag; agent signature `alg` must match `cnf.jwk`'s algorithm. Empty `p=` returns
+  `key_revoked` for any supported `k=`.
+- **Size caps (§5.1, §6.2, §7.7).** Raised `MAX_CREDENTIAL_BYTES` from 2,048 to 10,240 octets
+  and `MAX_HEADER_BYTES` from 2,560 to 16,384 octets to carry `ML-DSA-65` within half of Gmail
+  and Exchange Online's 32 KiB per-header limit.
+
+### API and CLI
+
+- New public types and helpers: `Algorithm`, `DEFAULT_ALGORITHM` (`Algorithm.MLDSA65`),
+  `PublicKey`, `revoked_dns_record(algorithm)`, and `split_txt_record(value)` for <=255-octet DNS
+  TXT character-string chunking.
+- `DomainKey.generate()` and `AgentKey.generate()` now default to `Algorithm.MLDSA65` and accept
+  an `algorithm` argument (`"mldsa65"`, `"mldsa44"`, `"es384"`, `"ed25519"`). `from_jwk()` loads
+  all four formats automatically; `from_seed()` defaults to `Algorithm.ED25519` for compatibility
+  with stored 32-octet Ed25519 seeds; new `from_scalar()` loads 48-octet P-384 private scalars.
+- `Issuer.dns_record_chunks` splits long ML-DSA TXT records into <=255-octet character strings.
+  `Issuer.issue()` accepts `AgentKey`, `PublicKey`, a public JWK mapping, or raw public-key bytes.
+- `Verified.domain_algorithm`, `Agent.key_algorithm`, `Credential.domain_algorithm`, and
+  `Credential.agent_algorithm` report the verified/parsed algorithms.
+- `sansio.select_domain_key()` now returns `PublicKey | Reason` instead of `bytes | Reason`.
+- CLI: `keygen --algorithm` (default `mldsa65`); `dns` emits <=255-octet chunked TXT strings and
+  supports `--revoke --algorithm <alg>` without requiring `--key`; `issue --agent-public` accepts
+  public JWK JSON or base64url raw key bytes; `check` and `verify` display key algorithms.
+- Minimum dependency raised to `cryptography>=48` (native OpenSSL ML-DSA support).
+
 ## 0.1.0: draft v0-07
 
 The first release on PyPI. Version 0.0.0 there is a placeholder that holds the name.

@@ -1,15 +1,14 @@
-"""Compact JWS (RFC 7515) with EdDSA (RFC 8037), only as Colophon uses it."""
+"""Compact JWS (RFC 7515) for Colophon's supported algorithms (§5.1, §6.5)."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
 from typing import Any
 
-from cryptography.exceptions import InvalidSignature
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
+from colophon_protocol._algorithms import Algorithm, PrivateKeyType, sign_bytes, verify_signature
 from colophon_protocol._codec import b64url_decode, b64url_encode, jcs, parse_ijson
-from colophon_protocol._ed25519 import small_order
 
 
 @dataclass(frozen=True, slots=True)
@@ -52,21 +51,33 @@ def parse_compact(token: str, *, detached: bool) -> CompactJws:
     return CompactJws(header_b64, payload_b64, header, payload, signature)
 
 
+def verify_jws(
+    algorithm: Algorithm,
+    public_key: bytes,
+    signature: bytes,
+    header_b64: str,
+    payload_b64: str,
+) -> bool:
+    """Verify a JWS signature over ``ASCII(header_b64 || "." || payload_b64)`` (§6.5)."""
+    return verify_signature(
+        algorithm, public_key, signature, f"{header_b64}.{payload_b64}".encode("ascii")
+    )
+
+
+def sign_jws(
+    algorithm: Algorithm, key: PrivateKeyType, header: dict[str, Any], payload: bytes
+) -> tuple[str, str]:
+    """Sign; return (header_b64.payload_b64, signature_b64). The header is serialized with JCS."""
+    signing_input = f"{b64url_encode(jcs(header))}.{b64url_encode(payload)}"
+    sig = sign_bytes(algorithm, key, signing_input.encode("ascii"))
+    return signing_input, b64url_encode(sig)
+
+
 def verify_ed25519(public_key: bytes, signature: bytes, header_b64: str, payload_b64: str) -> bool:
-    """Ed25519 over ``ASCII(header_b64 || "." || payload_b64)``, as §6.5 makes it exact.
-    False on any failure. OpenSSL checks S < L and the equation without the cofactor; an R of
-    small order is rejected here. Keys are checked where they are read."""
-    if len(signature) == 64 and small_order(signature[:32]):
-        return False
-    try:
-        key = Ed25519PublicKey.from_public_bytes(public_key)
-        key.verify(signature, f"{header_b64}.{payload_b64}".encode("ascii"))
-    except (InvalidSignature, ValueError):
-        return False
-    return True
+    """Verify an Ed25519 JWS signature (§6.5)."""
+    return verify_jws(Algorithm.ED25519, public_key, signature, header_b64, payload_b64)
 
 
 def sign_ed25519(key: Ed25519PrivateKey, header: dict[str, Any], payload: bytes) -> tuple[str, str]:
-    """Sign; return (header_b64.payload_b64, signature_b64). The header is serialized with JCS."""
-    signing_input = f"{b64url_encode(jcs(header))}.{b64url_encode(payload)}"
-    return signing_input, b64url_encode(key.sign(signing_input.encode("ascii")))
+    """Sign with Ed25519; return (header_b64.payload_b64, signature_b64)."""
+    return sign_jws(Algorithm.ED25519, key, header, payload)

@@ -13,14 +13,19 @@ from pathlib import Path
 from typing import Any, NoReturn
 
 from colophon_protocol import __version__
+from colophon_protocol._algorithms import (
+    DEFAULT_ALGORITHM,
+    Algorithm,
+    PublicKey,
+    split_txt_record,
+)
 from colophon_protocol._codec import b64url_decode
-from colophon_protocol._credential import jwk_thumbprint
 from colophon_protocol._record import select_domain_key
 from colophon_protocol.authres import colophon_resinfo, dkim_pass_domains
 from colophon_protocol.blocking import TxtResolver, verify
 from colophon_protocol.dns import StaticResolver
 from colophon_protocol.errors import ColophonError, DnsLimited
-from colophon_protocol.issuer import Issuer
+from colophon_protocol.issuer import Issuer, revoked_dns_record
 from colophon_protocol.keys import AgentKey, DomainKey
 from colophon_protocol.model import (
     KeyQuery,
@@ -110,29 +115,75 @@ def _emit(args: argparse.Namespace, data: dict[str, Any], human: str) -> None:
 
 
 def cmd_keygen(args: argparse.Namespace) -> int:
-    key = (DomainKey if args.role == "domain" else AgentKey).generate()
+    key = (DomainKey if args.role == "domain" else AgentKey).generate(args.algorithm)
     _write_secret(args.out, json.dumps(key.private_jwk()) + "\n")
-    data = {"role": args.role, "file": args.out, "public_jwk": key.public_jwk()}
-    data["thumbprint"] = key.thumbprint()
+    data: dict[str, Any] = {
+        "role": args.role,
+        "algorithm": key.algorithm.value,
+        "file": args.out,
+        "public_jwk": key.public_jwk(),
+        "thumbprint": key.thumbprint(),
+    }
     _emit(
         args,
         data,
-        f"wrote a private {args.role} key to {args.out} (mode 0600)\n"
-        f"public key  {key.public_jwk()['x']}\nthumbprint  {key.thumbprint()}",
+        f"wrote a private {args.role} key ({key.algorithm.value}) to {args.out} (mode 0600)\n"
+        f"thumbprint  {key.thumbprint()}",
     )
     return EXIT_OK
 
 
+def _zone_txt(record: str) -> str:
+    """Format a TXT record value as one or more <=255-octet quoted DNS character strings."""
+    return " ".join(f'"{chunk}"' for chunk in split_txt_record(record))
+
+
 def cmd_dns(args: argparse.Namespace) -> int:
+    if args.revoke and not args.key:
+        try:
+            alg = Algorithm.parse(args.algorithm)
+            host = args.host.lower()
+            # Validate host and selector via Issuer's rules
+            from colophon_protocol._grammar import is_selector  # noqa: PLC0415
+            from colophon_protocol.issuer import _host  # noqa: PLC0415
+
+            if _host(host) != host or not is_selector(args.selector):
+                _fail("invalid host or selector")
+        except (ColophonError, ValueError) as exc:
+            _fail(str(exc))
+        dns_name = f"{args.selector}._colophon.{host}"
+        record = revoked_dns_record(alg)
+        chunks = list(split_txt_record(record))
+        _emit(
+            args,
+            {
+                "name": dns_name,
+                "type": "TXT",
+                "algorithm": alg.value,
+                "value": record,
+                "chunks": chunks,
+            },
+            f"{dns_name}. 3600 IN TXT {_zone_txt(record)}",
+        )
+        return EXIT_OK
+    if not args.key:
+        _fail("--key is required unless --revoke is given")
     try:
         issuer = Issuer(args.host, args.selector, _domain_key(args.key))
     except ColophonError as exc:
         _fail(str(exc))
     record = issuer.revoked_record if args.revoke else issuer.dns_record
+    chunks = list(split_txt_record(record))
     _emit(
         args,
-        {"name": issuer.dns_name, "type": "TXT", "value": record},
-        f'{issuer.dns_name}. 3600 IN TXT "{record}"',
+        {
+            "name": issuer.dns_name,
+            "type": "TXT",
+            "algorithm": issuer.key.algorithm.value,
+            "value": record,
+            "chunks": chunks,
+        },
+        f"{issuer.dns_name}. 3600 IN TXT {_zone_txt(record)}",
     )
     return EXIT_OK
 
@@ -158,15 +209,21 @@ def cmd_check(args: argparse.Namespace) -> int:
         return EXIT_NO
     result = select_domain_key(answer)
     records = [r.decode("latin-1") for r in answer.records]
-    if isinstance(result, bytes):
+    if isinstance(result, PublicKey):
         data = {
             "name": query.name,
             "result": "key",
-            "thumbprint": jwk_thumbprint(result),
+            "algorithm": result.algorithm.value,
+            "thumbprint": result.thumbprint(),
             "records": records,
             "ttl": answer.ttl,
         }
-        _emit(args, data, f"{query.name}: domain key found\nthumbprint  {data['thumbprint']}")
+        _emit(
+            args,
+            data,
+            f"{query.name}: domain key found ({result.algorithm.value})\n"
+            f"thumbprint  {data['thumbprint']}",
+        )
         return EXIT_OK
     data = {"name": query.name, "result": result.value, "records": records, "ttl": answer.ttl}
     lines = [f"{query.name}: {result.value}"] + [f"  record  {_shown(r)}" for r in records]
@@ -186,14 +243,21 @@ def _principal(value: str) -> Principal:
 
 
 def cmd_issue(args: argparse.Namespace) -> int:
-    agent: AgentKey | bytes
+    agent: AgentKey | PublicKey | bytes
     if args.agent_key:
         agent = _agent_key(args.agent_key)
     else:
-        try:
-            agent = b64url_decode(args.agent_public)
-        except ValueError:
-            _fail("--agent-public is the base64url public key")
+        raw_arg = args.agent_public.strip()
+        if raw_arg.startswith("{"):
+            try:
+                agent = PublicKey.from_jwk(json.loads(raw_arg))
+            except ValueError as exc:
+                _fail(f"--agent-public JWK: {exc}")
+        else:
+            try:
+                agent = b64url_decode(raw_arg)
+            except ValueError:
+                _fail("--agent-public is the base64url public key or a public JWK")
     try:
         issuer = Issuer(args.host, args.selector, _domain_key(args.domain_key))
         credential = issuer.issue(
@@ -277,7 +341,8 @@ def _human(verdict: Verdict) -> str:
     ]
     if agent.scope is not None:
         lines.append(f"  scope      {_shown(agent.scope)}  (the issuer's words)")
-    lines.append(f"  agent key  {agent.key_thumbprint}")
+    lines.append(f"  agent key  {agent.key_thumbprint} ({agent.key_algorithm.value})")
+    lines.append(f"  domain key {verdict.selector} ({verdict.domain_algorithm.value})")
     lines.append(f"  reported   {colophon_resinfo(verdict)}  (§7.8)")
     return "\n".join(lines)
 
@@ -331,15 +396,30 @@ def parser() -> argparse.ArgumentParser:
         p.add_argument("--json", action="store_true", help="machine-readable output")
         return p
 
-    p = command("keygen", "Generate an Ed25519 key and write it as a private JWK, mode 0600.")
+    p = command(
+        "keygen",
+        "Generate a signing key (default: mldsa65) and write it as a private JWK, mode 0600.",
+    )
     p.add_argument("--role", choices=["domain", "agent"], default="domain")
+    p.add_argument(
+        "--algorithm",
+        choices=[a.value for a in Algorithm],
+        default=DEFAULT_ALGORITHM.value,
+        help=f"signature algorithm (default: {DEFAULT_ALGORITHM.value})",
+    )
     p.add_argument("--out", required=True, help="file to create; an existing one is refused")
     p.set_defaults(run=cmd_keygen)
 
-    p = command("dns", "Print the TXT record for a domain key.")
-    p.add_argument("--key", required=True, help="the domain key JWK file")
+    p = command("dns", "Print the TXT record for a domain key (or a revocation record).")
+    p.add_argument("--key", help="the domain key JWK file (optional with --revoke)")
     p.add_argument("--host", required=True)
     p.add_argument("--selector", required=True)
+    p.add_argument(
+        "--algorithm",
+        choices=[a.value for a in Algorithm],
+        default=DEFAULT_ALGORITHM.value,
+        help="algorithm when using --revoke without --key",
+    )
     p.add_argument("--revoke", action="store_true", help="print the revoking record (p=)")
     p.set_defaults(run=cmd_dns)
 

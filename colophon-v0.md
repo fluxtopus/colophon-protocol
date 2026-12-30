@@ -1,6 +1,6 @@
 # Colophon v0: Agent Signatures for Email
 
-Draft v0-07, 2026-11-20. For review. It may change before v0 final, so a deployment must be ready to follow a later draft.
+Draft v0-08, 2026-12-30. For review. It may change before v0 final, so a deployment must be ready to follow a later draft.
 Editor: Jorge Vivas (Fluxtopus).
 Licence: Apache 2.0.
 
@@ -52,7 +52,7 @@ Colophon adds that. It is built on what email already has:
 - DKIM, for the domain;
 - DNS, for keys;
 - MIME, for the message;
-- JOSE (JWS, JWK, EdDSA) and JCS, for signatures.
+- JOSE (JWS, JWK, ML-DSA, ES384, EdDSA) and JCS, for signatures.
 
 It needs no central registry, no HTTPS fetch, and no service run by any one company.
 
@@ -87,9 +87,9 @@ The key words "MUST", "MUST NOT", "REQUIRED", "SHALL", "SHALL NOT", "SHOULD", "S
 | Agent | Software that sends email on someone's behalf and signs it with its own key. |
 | Principal | The person, or organisation, whose authority the agent carries. |
 | Issuer | The domain that issues credentials to agents. It is the host of the agent's address, and its mail system sends the agent's mail. Usually it is a mail provider acting for the domain. |
-| Domain key | An Ed25519 key pair of the issuer. The public key is published in DNS under a selector. |
+| Domain key | A signing key pair of the issuer (ML-DSA-65, ML-DSA-44, P-384, or legacy Ed25519). The public key is published in DNS under a selector. |
 | Selector | A DNS label that names one domain key, as in DKIM. |
-| Agent key | An Ed25519 key pair held for one agent address. |
+| Agent key | A signing key pair held for one agent address (ML-DSA-65, ML-DSA-44, P-384, or legacy Ed25519). |
 | Credential | A short-lived statement, signed with a domain key. It binds an agent key to one address, a principal disclosure and an optional scope. |
 | Agent signature | A signature by the agent key over the message's signing input. |
 | Signing input | A JSON object built from the message. Signer and verifier build it the same way. |
@@ -145,14 +145,22 @@ Here `<host>` is the domain of the agent addresses: the right-hand side of the `
 The record is a tag list in the style of DKIM (RFC 6376 §3.2):
 
 ```
-v=COLOPHON0; k=ed25519; p=<base64url of the 32-byte Ed25519 public key>
+v=COLOPHON0; k=mldsa65; p=<base64url of the public key>
 ```
 
 - `v` MUST be `COLOPHON0`.
-- `k` MUST be `ed25519`.
-- `p` is the raw 32-octet public key (RFC 8032), in base64url. An empty `p=` means the key is revoked.
+- `k` MUST be one of the algorithms in the table below. `mldsa65` is RECOMMENDED for new keys. `ed25519` is deprecated for new keys and kept for backward-compatible verification during migration (§9).
+
+| `k` | JWS `alg` | Public key in `p` | Status |
+| --- | --- | --- | --- |
+| `mldsa65` | `ML-DSA-65` | 1,952 octets, raw NIST FIPS 204 ML-DSA-65 public key (RFC 9964) | **RECOMMENDED** (NIST Category 3 PQC) |
+| `mldsa44` | `ML-DSA-44` | 1,312 octets, raw NIST FIPS 204 ML-DSA-44 public key (RFC 9964) | Compact PQC (NIST Category 2) |
+| `es384` | `ES384` | 97 octets, SEC1 uncompressed NIST P-384 point `0x04 \|\| x \|\| y` | Compact classical interim (Category 3) |
+| `ed25519` | `EdDSA` | 32 octets, raw Ed25519 public key (RFC 8032) | Deprecated; kept for backward compatibility |
+
+- `p` is the public key in the format the table gives, in base64url. An empty `p=` means the key is revoked.
 - The record is parsed like the header (§6.2): all whitespace is removed, then it is a list of `name=value` items separated by `;`. Unknown tags are ignored. A record with a duplicate tag is not a Colophon record.
-- If a TXT record has several character strings, they are joined with nothing between them before parsing, as in DKIM.
+- If a TXT record has several character strings, they are joined with nothing between them before parsing, as in DKIM. An `mldsa65` record is 2,629 octets (11 character strings of at most 255 octets); an `mldsa44` record is 1,776 octets (7 strings); `es384` (153 octets) and `ed25519` (69 octets) fit in one string.
 - A record is a string of octets, and is never decoded as text. A record with an octet above 0x7F is not a Colophon record (§7.4).
 
 A selector is one DNS label: lowercase letters, digits and hyphens, from 1 to 63 characters, not starting or ending with a hyphen. Its grammar is `[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?`.
@@ -183,13 +191,13 @@ A single CNAME at `_colophon.<host>` does not work: a CNAME does not redirect th
 
 ### 5.1 Format
 
-A credential is a JWS in compact serialization (RFC 7515), with an Ed25519 signature (`EdDSA`, RFC 8037) by a domain key.
+A credential is a JWS in compact serialization (RFC 7515), signed by a domain key using one of the algorithms of §4.1 (`ML-DSA-65`, `ML-DSA-44`, `ES384`, or legacy `EdDSA`). `ML-DSA-65` is RECOMMENDED.
 
 **Protected header**
 
 | Member | Value |
 | --- | --- |
-| `alg` | `EdDSA` |
+| `alg` | `ML-DSA-65`, `ML-DSA-44`, `ES384`, or `EdDSA` (MUST match the domain key's `k=` tag in DNS) |
 | `typ` | `colophon-cred+jwt` |
 | `kid` | the selector of the domain key |
 
@@ -202,11 +210,20 @@ A verifier MUST reject a protected header that contains `crit`. It ignores any o
 | `iss` | yes | A string: the issuer host, in lowercase. It MUST equal the host of `from`. |
 | `sub` | yes | A string: the agent ID, unique within the issuer. Grammar: `[A-Za-z0-9._-]{1,64}`. |
 | `from` | yes | A string: the one address the agent sends from, already in canonical form (§6.4). |
-| `cnf` | yes | An object: `{"jwk": {"kty": "OKP", "crv": "Ed25519", "x": "<base64url public key>"}}`, where `x` decodes to 32 octets that are a valid public key (§6.5). This is the agent key, as a proof-of-possession key (RFC 7800). |
+| `cnf` | yes | An object `{"jwk": <public JWK>}` carrying a valid public key (§6.5) for one of the supported algorithms (table below). This is the agent key, as a proof-of-possession key (RFC 7800). The domain key and agent key algorithms are independent. |
 | `principal` | yes | An object: the disclosure (§5.3). |
 | `scope` | no | A string: a statement of the agent's authority, in plain words (§5.4). |
 | `iat` | yes | An integer: the time the credential was issued. |
 | `exp` | yes | An integer: the time it expires. `exp - iat` MUST be more than 0 and at most 86,400 (24 hours). |
+
+**Agent key JWK (`cnf.jwk`)**
+
+| Algorithm | `cnf.jwk` |
+| --- | --- |
+| `ML-DSA-65` (RFC 9964) | `{"kty": "AKP", "alg": "ML-DSA-65", "pub": "<base64url of 1,952-octet public key>"}` |
+| `ML-DSA-44` (RFC 9964) | `{"kty": "AKP", "alg": "ML-DSA-44", "pub": "<base64url of 1,312-octet public key>"}` |
+| `ES384` (RFC 7518) | `{"kty": "EC", "crv": "P-384", "x": "<base64url of 48-octet x>", "y": "<base64url of 48-octet y>"}` |
+| `EdDSA` (RFC 8037) | `{"kty": "OKP", "crv": "Ed25519", "x": "<base64url of 32-octet public key>"}` |
 
 Each claim MUST have the JSON type its row gives, and match its grammar where one is given. Otherwise the credential is invalid (§7.2 step 13). A string is never read as a number, nor a number as a string.
 
@@ -219,7 +236,7 @@ JSON that breaks these rules makes the message malformed (§7.2 step 7).
 
 The payload SHOULD be serialized with JCS. A verifier does not depend on this: it checks the signature over the bytes as sent.
 
-The whole credential in compact form MUST be at most 2,048 octets, and the whole header value at most 2,560 (§6.2). Each field cap in this section is a maximum on its own. Not every field can be at its cap at once: a credential with every field at its maximum, made of characters that JSON escapes, comes to about 2,600 octets. The total caps bind, and the issuer MUST keep within them. The credential in Appendix A is 590 octets.
+The whole credential in compact form MUST be at most 10,240 octets, and the whole header value at most 16,384 (§6.2). Each field cap in this section is a maximum on its own. The total caps bind, and the issuer MUST keep within them. Typical credential sizes are about 8,340 octets for `ML-DSA-65`, 6,020 for `ML-DSA-44`, 755 for `ES384`, and 590 for `EdDSA` (Appendix A).
 
 A verifier MUST ignore claims it does not know. Claim names without a colon (`:`) are reserved for this specification. An extension claim name MUST contain a colon, for example `example.com:tier` (§11).
 
@@ -330,7 +347,7 @@ Colophon-Signature: v=0; c=<credential>; b=<agent signature>
 - The signer MAY fold the header anywhere, including inside values (RFC 5322 §2.2.3).
 - Before parsing, a verifier removes all whitespace: SP, HTAB, CR and LF.
 - The value is then a list of items separated by `;`. Empty items are ignored. Every other item is `name=value`: the name matches `[a-z][a-z0-9_]*`, and the value may be empty. An item without `=`, a name that does not match (`V`, for example), or a duplicate name makes the header malformed. Unknown tags are ignored.
-- With whitespace removed, the value MUST be at most 2,560 octets, and `c` at most 2,048. A larger one is malformed. In practice the value is about 700 octets. With the four members of §6.5 alone, a 2,048-octet credential gives a value of about 2,310 octets; the rest of the 2,560 is room for extensions.
+- With whitespace removed, the value MUST be at most 16,384 octets, and `c` at most 10,240. A larger one is malformed. Typical header values are about 12,890 octets for `ML-DSA-65`, 9,380 for `ML-DSA-44`, 1,010 for `ES384`, and 810 for `EdDSA`. The 16,384-octet cap is half of the 32 KiB per-header limit documented by Gmail and Exchange Online, leaving ample room for extensions and other headers.
 - The issuer's DKIM signature MUST cover `Colophon-Signature`, and SHOULD use relaxed header canonicalization (RFC 6376 §3.4.2) so that refolding in transit does not break DKIM. Verifiers do not check this.
 
 ### 6.3 The signing input
@@ -410,7 +427,7 @@ An absent `Subject` is `""`. More than one `Subject` makes the message malformed
 
 ### 6.5 The agent signature
 
-The agent signature is a JWS with a detached payload (RFC 7515 Appendix F), signed with the agent key, `EdDSA`. The payload is the JCS signing input. It is not sent: the verifier rebuilds it from the message.
+The agent signature is a JWS with a detached payload (RFC 7515 Appendix F), signed with the agent key named in `cnf.jwk`. The payload is the JCS signing input. It is not sent: the verifier rebuilds it from the message.
 
 It travels as `<protected header>..<signature>`, the compact form with the payload left out.
 
@@ -418,21 +435,25 @@ It travels as `<protected header>..<signature>`, the compact form with the paylo
 
 | Member | Value |
 | --- | --- |
-| `alg` | `EdDSA` |
+| `alg` | `ML-DSA-65`, `ML-DSA-44`, `ES384`, or `EdDSA` (MUST match the algorithm of `cnf.jwk`) |
 | `typ` | `colophon-sig` |
 | `iat` | when the signer signed, an integer |
 | `nonce` | a random value, at least 96 bits, in base64url. Grammar: `[A-Za-z0-9_-]{16,64}`. |
 
 A verifier MUST reject `crit`, and ignores other members.
 
-The signature is computed as in RFC 7515: Ed25519 over `ASCII(BASE64URL(header) || "." || BASE64URL(JCS(signing input)))`.
+The signature is computed as in RFC 7515 over `ASCII(BASE64URL(header) || "." || BASE64URL(JCS(signing input)))`.
 
-**Ed25519 verification.** Both signatures in a message, the credential's and the agent's, are checked as RFC 8032 §5.1.7 says, with the choices it leaves open made exact. Ed25519 libraries differ on them, and a verifier that is more lenient than these rules accepts signatures that others reject.
-- A public key, the domain key or the agent key, is valid when it decodes as RFC 8032 §5.1.3 says, which fails when the encoded y is p (2^255 - 19) or more, and the point is not of small order: 8 times the point is not the identity. The identity key is invalid, for example: under it, the signature R = identity, S = 0 verifies for every message. An invalid domain key is `key_not_found` (§7.4). An invalid agent key makes the credential invalid (§5.1).
-- In a signature R || S, S is less than the group order L, and R is not of small order.
-- With k = SHA-512(R || A || M) mod L, the signature verifies when the encoding of [S]B - [k]A equals R, octet for octet. This is the equation without the cofactor. A signature that only the cofactored equation, [8][S]B = [8]R + [8][k]A, accepts does not verify.
+**Signature and key verification rules.** Both signatures in a message, the credential's and the agent's, are checked under the exact rules for their algorithm below, so every verifier reaches the same verdict on every key and signature.
 
-These are the rules libsodium applies by default. Signers that follow RFC 8032 meet them.
+- **ML-DSA-65 and ML-DSA-44 (`ML-DSA-65`, `ML-DSA-44`, FIPS 204, RFC 9964).** Pure ML-DSA (`ML-DSA.Sign` / `ML-DSA.Verify`) with an empty context string (`ctx = ""`). Public keys MUST be exactly 1,952 octets (`ML-DSA-65`) or 1,312 octets (`ML-DSA-44`). Signatures MUST be exactly 3,309 octets (`ML-DSA-65`) or 2,420 octets (`ML-DSA-44`).
+- **ES384 (`ES384`, FIPS 186-5, RFC 7518 §3.4).** ECDSA over NIST P-384 with SHA-384.
+  - A domain public key in DNS `p=` MUST be a 97-octet SEC1 uncompressed point (`0x04 || x || y`, X9.62 / SEC1 §2.3.3); compressed and hybrid encodings are rejected. In `cnf.jwk`, `x` and `y` MUST each decode from strict base64url to exactly 48 octets (big-endian unsigned integers, zero-padded to 48 octets). In both places, `(x, y)` MUST satisfy `0 <= x < p`, `0 <= y < p`, and the NIST P-384 curve equation (not the point at infinity).
+  - A signature MUST be exactly 96 octets: `r || s`, each a 48-octet big-endian unsigned integer, with `0 < r < n` and `0 < s < n` (where `n` is the P-384 curve order). ASN.1 DER signatures are rejected.
+- **Ed25519 (`EdDSA`, RFC 8032 §5.1.7).** Checked with the choices RFC 8032 leaves open made exact, as libsodium applies by default:
+  - A public key, the domain key or the agent key, is valid when it decodes as RFC 8032 §5.1.3 says, which fails when the encoded y is p (2^255 - 19) or more, and the point is not of small order: 8 times the point is not the identity. The identity key is invalid, for example: under it, the signature R = identity, S = 0 verifies for every message. An invalid domain key is `key_not_found` (§7.4). An invalid agent key makes the credential invalid (§5.1).
+  - In a signature R || S, S is less than the group order L, and R is not of small order.
+  - With k = SHA-512(R || A || M) mod L, the signature verifies when the encoding of [S]B - [k]A equals R, octet for octet. This is the equation without the cofactor. A signature that only the cofactored equation, [8][S]B = [8]R + [8][k]A, accepts does not verify.
 
 ### 6.6 Signing
 
@@ -484,20 +505,20 @@ A verifier runs these steps in order. The first step that fails gives the verdic
 | 2 | It has exactly one. | `multiple_signatures` |
 | 3 | The header section is well formed (§6.1), and `From` has exactly one address. Let H be its host. | `malformed` |
 | 4 | At least one DKIM signature passed with `d=` equal to H (compared case-insensitively). If none did, stop here, before any DNS lookup. | `dkim_unaligned` |
-| 5 | With whitespace removed, the header value is at most 2,560 octets, parses as a tag list (§6.2), and has a `v` tag. | `malformed` |
+| 5 | With whitespace removed, the header value is at most 16,384 octets, parses as a tag list (§6.2), and has a `v` tag. | `malformed` |
 | 6 | `v` is `0`. | `unsupported_version` |
-| 7 | It has `c` and `b`, and `c` is at most 2,048 octets. Both parse as compact JWS in strict base64url, `b` with an empty payload. Their protected headers and the claims are JSON objects that follow the JSON rules of §5.1. | `malformed` |
-| 8 | The credential header has `alg` `EdDSA`, `typ` `colophon-cred+jwt`, a valid selector in `kid`, and no `crit`. `iss` equals H exactly, octet for octet, so it must be lowercase. | `credential_invalid` |
+| 7 | It has `c` and `b`, and `c` is at most 10,240 octets. Both parse as compact JWS in strict base64url, `b` with an empty payload. Their protected headers and the claims are JSON objects that follow the JSON rules of §5.1. | `malformed` |
+| 8 | The credential header has a supported `alg` (`ML-DSA-65`, `ML-DSA-44`, `ES384`, or `EdDSA`), `typ` `colophon-cred+jwt`, a valid selector in `kid`, and no `crit`. `iss` equals H exactly, octet for octet, so it must be lowercase. | `credential_invalid` |
 | 9 | Look up TXT at `<kid>._colophon.H` (§7.4). | `dns_error`, `dns_limited` |
-| 10 | The answer holds exactly one Colophon record, and it has `k=ed25519` and a `p` tag (§7.4). | `key_not_found` |
-| 11 | `p` is not empty, and is a valid public key (§6.5) of 32 octets in strict base64url (§7.4). | `key_revoked` if empty, otherwise `key_not_found` |
-| 12 | The credential's signature verifies with that key (§6.5). | `credential_invalid` |
-| 13 | Every claim has its JSON type and grammar (§5.1 to §5.4): `sub`, `from`, `principal`, `scope`, `cnf` with a valid public key (§6.5), and `0 < exp - iat <= 86400`. | `credential_invalid` |
+| 10 | The answer holds exactly one Colophon record, and it has a supported `k` (`mldsa65`, `mldsa44`, `es384`, or `ed25519`) and a `p` tag (§7.4). | `key_not_found` |
+| 11 | `p` is not empty, and is a valid public key for that `k` (§6.5) in strict base64url (§7.4). | `key_revoked` if empty, otherwise `key_not_found` |
+| 12 | The credential header's `alg` matches the DNS record's `k` (§4.1), and the credential's signature verifies with that key (§6.5). | `credential_invalid` |
+| 13 | Every claim has its JSON type and grammar (§5.1 to §5.4): `sub`, `from`, `principal`, `scope`, `cnf` with a valid public JWK for a supported algorithm (§5.1, §6.5), and `0 < exp - iat <= 86400`. | `credential_invalid` |
 | 14 | `iat - 300 <= arrival <= exp + 7200`. | `credential_expired` |
 | 15 | `from` equals the canonical `From` address. | `from_mismatch` |
 | 16 | The layout is valid (§6.1). Parts are checked from the top, and the first failure gives the reason. For each part, its header section and `Content-*` fields are checked first: a line that is not a field, a duplicate field, or a `Content-Type` or parameter that does not parse is `malformed`. Then its type, charset, `format`, transfer encoding and disposition: a failure there is `layout`. The multipart structure is checked after the top level's type and transfer encoding, and before the parts: a failure there is `malformed`. | `layout`, `malformed` |
 | 17 | The signing input can be built (§6.3, §6.4). | `malformed` |
-| 18 | The signature header has `alg` `EdDSA`, `typ` `colophon-sig`, a `nonce` that matches its grammar, an integer `iat`, and no `crit`. `iat <= min(exp, arrival + 300)`. | `signature_invalid` |
+| 18 | The signature header has `alg` matching `cnf.jwk`'s algorithm, `typ` `colophon-sig`, a `nonce` that matches its grammar, an integer `iat`, and no `crit`. `iat <= min(exp, arrival + 300)`. | `signature_invalid` |
 | 19 | The agent signature verifies with the key in `cnf`, over the rebuilt signing input (§6.5). | `signature_invalid` |
 | 20 | `To` or `Cc` lists an address of the mailbox (§7.5). | `not_addressed` |
 | 21 | The message is verified within the verifier's delay D after arrival, the replay store can be read and written, and the tuple (mailbox, `iss`, `sub`, `nonce`) has not verified before (§7.6). | `replay_unchecked`, `replay` |
@@ -506,7 +527,7 @@ If every step passes, the verdict is **verified**.
 
 Steps 1 and 2 count the header lines that start a field named `Colophon-Signature`, before step 3 checks the rest of the header section. Such a line comes before the first empty line, and starts with the field name, in any case, followed at once by a colon. Every other line is passed over in the count, even one that step 3 then finds malformed, such as a line that is not a field or a line with a CR alone. So a message with no such line is `no_signature`, and one with two is `multiple_signatures`, whatever else is wrong with its header section.
 
-A verifier does at most one DNS lookup and two Ed25519 verifications per message.
+A verifier does at most one DNS lookup and two signature verifications per message.
 
 The constants:
 - 300 seconds allows for clocks that run fast.
@@ -544,9 +565,9 @@ A verdict never blocks delivery by itself. Receivers may still apply their own p
 2. parses each record as a tag list, as §6.2 does;
 3. discards every record that has an octet above 0x7F, does not parse, has a duplicate tag, or has no `v=COLOPHON0` tag. These are not Colophon records;
 4. if no Colophon record remains, or more than one, stops with `key_not_found`. NXDOMAIN and an answer with no TXT records count as none;
-5. if the record has no `k=ed25519` tag, or no `p` tag, stops with `key_not_found`;
+5. if the record has no supported `k` tag (`mldsa65`, `mldsa44`, `es384`, or `ed25519`), or no `p` tag, stops with `key_not_found`;
 6. if `p` is empty, stops with `key_revoked`;
-7. if `p` is not strict base64url of exactly 32 octets, or they are not a valid public key (§6.5), stops with `key_not_found`.
+7. if `p` is not strict base64url of a valid public key for that `k` (§6.5), stops with `key_not_found`.
 
 Otherwise `p` is the domain key.
 
@@ -578,8 +599,8 @@ These values are set for v0. A later version may revise them from real traffic. 
 
 | Item | Limit |
 | --- | --- |
-| `Colophon-Signature` value, whitespace removed | 2,560 octets |
-| Credential (`c`), whitespace removed | 2,048 octets |
+| `Colophon-Signature` value, whitespace removed | 16,384 octets |
+| Credential (`c`), whitespace removed | 10,240 octets |
 | Credential lifetime (`exp - iat`) | at most 24 hours |
 | Credential life left when signing | at least 6 hours (SHOULD; not checked) |
 | Arrival grace after `exp` | 2 hours |
@@ -592,7 +613,7 @@ These values are set for v0. A later version may revise them from real traffic. 
 | DNS lookup budget | 2 seconds, wall clock, retries included |
 | Negative cache | at least 5 minutes |
 | DNS misses per domain | 20 per hour (RECOMMENDED) |
-| Work per message | at most 1 DNS lookup and 2 Ed25519 verifications |
+| Work per message | at most 1 DNS lookup and 2 signature verifications |
 | Message size | none of its own: the receiver's SMTP limit applies (RFC 1870) |
 | Multipart boundary | 1 to 70 characters (RFC 2046) |
 | Delay from arrival to verification (D) | the verifier's choice, 24 hours for example; replay tuples are kept for it |
@@ -675,6 +696,8 @@ It does not mean:
 
 **The subject is signed as octets.** A receiver decodes encoded words to show the subject, and mail libraries disagree on unusual input: a character split across two encoded words, an unknown charset, invalid octets. The signature binds the octets, not one reading of them. A receiver SHOULD show a subject it cannot decode cleanly in its raw form, not a repaired one. A signer SHOULD send an ASCII subject as plain text and encode a non-ASCII subject as whole `utf-8` encoded words, or as UTF-8 (RFC 6532).
 
+**Post-quantum migration and algorithm choice.** The December 30, 2026 U.S. government follow-up joint statement on post-quantum cryptography targets Ed25519 (and prime-field curves other than P-384 and P-521) for accelerated migration to NIST post-quantum standards. v0-08 adds NIST FIPS 204 ML-DSA (`mldsa65` as the RECOMMENDED default, `mldsa44` for tighter header/DNS budgets) and NIST P-384 (`es384`) as a compact classical interim option, while keeping `ed25519` for backward-compatible verification during migration. Issuers SHOULD NOT generate new `ed25519` keys; deployments that currently sign with `ed25519` SHOULD rotate selectors to `mldsa65` (or `mldsa44` / `es384` where legacy mail or DNS infrastructure cannot yet carry a 12.9 KiB header or 2.6 KiB TXT record). Verifiers enforce strict algorithm binding at steps 12 and 18 (`alg` MUST match the DNS record's `k=` tag for credentials and `cnf.jwk`'s algorithm for agent signatures), preventing algorithm-confusion attacks.
+
 **Ed25519 edge cases.** Ed25519 libraries disagree on non-canonical encodings, keys and points of small order, and the cofactor. A key of small order, the identity above all, lets one signature verify for every message. §6.5 fixes every one of these choices, so that such keys are rejected and every verifier reaches the same verdict on every signature.
 
 **Lookalike domains.** Colophon proves which domain spoke, not that it is the domain the user expects. A receiver SHOULD make internationalized and lookalike domains visible, for example by showing A-labels or by flagging confusable characters.
@@ -703,7 +726,7 @@ It does not mean:
 
 **Denial of service.**
 - Key lookups happen only after aligned DKIM passes, have a 2-second budget, and misses are rate-limited.
-- A message costs at most one DNS lookup and two Ed25519 verifications.
+- A message costs at most one DNS lookup and two signature verifications.
 - Size limits (§7.7) bound parsing. Colophon sets no limit on the message itself: the receiver's SMTP size limit applies (RFC 1870), and parsing and hashing take time linear in the message's size. Grammars are strict, and verifiers reject what they cannot read rather than repair it.
 - JSON must be I-JSON, which rejects duplicate keys, a common source of parser disagreement.
 
@@ -825,6 +848,11 @@ No open issue blocks v0 final. Issues 1, 2, 4, 5 and 6 are resolved, and stay he
 7. **Marking agent mail.** Proposed for the next draft: the signer SHOULD mark a signed message `Auto-Submitted: auto-generated` (RFC 3834), and the issuer's DKIM signature SHOULD cover that field. Verifiers would not check it.
    - **Why.** An agent wrote the message, which is what RFC 3834 means by auto-generated. The mark also tells auto-responders, other agents among them, not to answer. That keeps two agents from replying to each other without end.
    - **Found in deployment.** The first production issuer sends through a provider's SMTP relay. The relay added `List-Id` and one-click `List-Unsubscribe` to signed mail that lacked the mark. Receivers then showed agent mail as a mailing list, with an unsubscribe button. With the mark, the relay added neither. The added fields are not covered, so the messages verified either way.
+8. **Algorithm agility and post-quantum migration in v0-08.** Resolved in v0-08, on 2026-12-30, in response to the December 30, 2026 U.S. government follow-up joint statement targeting Ed25519 for accelerated migration to NIST PQC standards.
+   - **Version (`v=0` vs `v=1`).** Decided: extend draft `v0` with algorithm agility (`v0-08`), using the existing DNS `k=`, JWS `alg`, and JWK `kty` fields, keeping `v=0`, `v=COLOPHON0`, and the signing input unchanged. Existing `ed25519` messages continue to verify; `v=1` stays reserved for signing-input changes such as Colophon Tasks (§11, §14). Not chosen: freeze `v0` on Ed25519 only and fork `v=1`, which would ship `v0` final on a deprecated algorithm.
+   - **Algorithms.** Decided: `mldsa65` (`ML-DSA-65`, FIPS 204 Category 3, RFC 9964 `AKP`, RECOMMENDED default), `mldsa44` (`ML-DSA-44`, Category 2 compact PQC), `es384` (`ES384`, NIST P-384, compact classical interim retained by the Dec 30, 2026 guidance), and legacy `ed25519` (`EdDSA`, backward-compatible verification). Not chosen: `ML-DSA-87`, whose header (~17.5–18.1 KiB) exceeds half of the 32 KiB per-header limit of major mail systems and whose 3.5 KiB DNS TXT record approaches provider TXT limits.
+   - **Size caps (§7.7).** Decided: raise `c` from 2,048 to 10,240 octets and `Colophon-Signature` from 2,560 to 16,384 octets. `ML-DSA-65` needs ~8.3–8.9 KiB for `c` and ~12.9–13.5 KiB total, leaving headroom for extensions while staying at half of Gmail and Exchange Online's 32 KiB per-header limit.
+   - **P-384 DNS encoding (§4.1, §6.5).** Decided: 97-octet SEC1 uncompressed point (`0x04 || x || y`) in DNS `p=`, and fixed 48-octet `x` and `y` in `cnf.jwk`. Uncompressed SEC1 is natively supported by OpenSSL, WebCrypto (`raw`), Go, and Rust without custom decompression, and fits in a single 255-octet DNS TXT string (153 octets). Not chosen: 49-octet compressed SEC1, which WebCrypto does not accept natively.
 
 ## Appendix A. Worked example
 
@@ -1007,7 +1035,8 @@ Two inputs stand for the receiver's state. `dns_misses` is the number of misses 
 | Padded base64url in c | `malformed` |
 | A fraction in exp | `malformed` |
 | A duplicate claim | `malformed` |
-| Credential over 2,048 octets | `malformed` |
+| Credential over 10,240 octets | `malformed` |
+| Colophon-Signature over 16,384 octets | `malformed` |
 | Escaped surrogate in sub | `malformed` |
 | Noncharacter U+FFFF in scope | `malformed` |
 | A CR alone in To | `malformed` |
@@ -1065,6 +1094,33 @@ Two inputs stand for the receiver's state. `dns_misses` is the number of misses 
 | Signature iat 10 minutes after arrival | `signature_invalid` |
 | Delivered to a mailbox not in To or Cc (Bcc) | `not_addressed` |
 | Replay store unavailable | `replay_unchecked` |
+| ES384 domain and agent keys | verified |
+| ML-DSA-44 domain and agent keys | verified |
+| ML-DSA-65 domain and agent keys | verified |
+| ML-DSA-65 domain key with ES384 agent key | verified |
+| ES384 domain key with ML-DSA-44 agent key | verified |
+| ES384 record with empty p= | `key_revoked` |
+| ML-DSA-44 record with empty p= | `key_revoked` |
+| ML-DSA-65 record with empty p= | `key_revoked` |
+| ES384 domain key in compressed form (49 octets, not 97) | `key_not_found` |
+| ES384 domain key not on curve P-384 | `key_not_found` |
+| ML-DSA-44 domain key of 1,311 octets | `key_not_found` |
+| ML-DSA-65 domain key of 1,951 octets | `key_not_found` |
+| Credential alg EdDSA against ES384 DNS key | `credential_invalid` |
+| Credential alg ML-DSA-44 against ML-DSA-65 DNS key | `credential_invalid` |
+| Credential alg ES384 against Ed25519 DNS key | `credential_invalid` |
+| Unsupported credential alg RS256 | `credential_invalid` |
+| ES384 agent key with signature alg EdDSA | `signature_invalid` |
+| ML-DSA-65 agent key with signature alg ML-DSA-44 | `signature_invalid` |
+| ML-DSA-65 credential with tampered signature | `credential_invalid` |
+| ML-DSA-65 agent signature with tampered body | `signature_invalid` |
+| ES384 agent signature with tampered body | `signature_invalid` |
+| ES384 agent key off curve in cnf.jwk | `credential_invalid` |
+| ES384 agent key with 47-octet x in cnf.jwk | `credential_invalid` |
+| ML-DSA-65 agent key of 1,951 octets in cnf.jwk | `credential_invalid` |
+| AKP agent key with unsupported alg ML-DSA-87 in cnf.jwk | `credential_invalid` |
+| ES384 signature in ASN.1 DER instead of 96-octet r\|\|s | `signature_invalid` |
+| ES384 signature with r = 0 | `signature_invalid` |
 
 Some of these changes would also break DKIM in real mail. The vectors test the Colophon checks alone, with the DKIM result given as an input.
 
@@ -1110,6 +1166,7 @@ The design was settled one question at a time. Each decision has a longer record
 | Subject and Reply-To | Both signed. The subject is signed raw, not decoded. |
 | Limits | Fixed for v0; v1 may revise them from traffic. |
 | Message syntax | Header sections and MIME read strictly, with their own rules (§6.1): what a strict reader cannot read is malformed, not repaired. Decided in v0-06 (§15, issue 5). |
+| Signature algorithms | Algorithm agility under v0 (`ML-DSA-65` recommended, `ML-DSA-44`, `ES384`, legacy `EdDSA`), with strict DNS/JWS/JWK binding (§4.1, §5.1, §6.5). Decided in v0-08 (§15, issue 8). |
 | Ed25519 | RFC 8032 with its open choices made exact: valid keys, S < L, R not of small order, no cofactor (§6.5). Decided in v0-06 (§15, issue 5). |
 | Replay store | A verifier that cannot check the store does not verify. Tuples are kept for the verifier's delay from arrival to verification (§7.6). Decided in v0-06 (§15, issue 5). |
 | Tag letters | `c` for the credential and `b` for the agent signature. |
@@ -1126,6 +1183,15 @@ The design was settled one question at a time. Each decision has a longer record
 | Relation to A2A | Independent, with a defined bridge. |
 
 ## Appendix E. Changes
+
+### v0-08
+
+v0-08 adds post-quantum and classical algorithm agility in response to the December 30, 2026 U.S. government follow-up joint statement targeting Ed25519 for accelerated migration to NIST PQC standards. §15, issue 8 records the design choices. Existing `ed25519` messages, DNS records, and Appendix A's worked example remain valid without change.
+
+- **Algorithms (§4.1, §5.1, §6.5).** Added NIST FIPS 204 `ML-DSA-65` (`k=mldsa65`, RECOMMENDED default, RFC 9964 `AKP` JWK), `ML-DSA-44` (`k=mldsa44`, compact PQC), and NIST P-384 `ES384` (`k=es384`, 97-octet uncompressed SEC1 in DNS, `EC` JWK, 96-octet raw `r || s` signatures) alongside backward-compatible `EdDSA` (`k=ed25519`, deprecated for new keys). Domain key and agent key algorithms are independent.
+- **Strict algorithm binding (§7.2 steps 8, 10–12, 18–19).** Credential `alg` MUST match the DNS record's `k=` tag; agent signature `alg` MUST match `cnf.jwk`'s algorithm. Empty `p=` returns `key_revoked` for any supported `k=`.
+- **Size caps (§5.1, §6.2, §7.7).** Raised the credential cap from 2,048 to 10,240 octets and the `Colophon-Signature` header cap from 2,560 to 16,384 octets to accommodate `ML-DSA-65` while staying within half of Gmail and Exchange Online's 32 KiB per-header limit.
+- **Vectors.** Updated the credential-cap vector to 10,240 octets and added 28 new deliveries covering `ES384`, `ML-DSA-44`, `ML-DSA-65`, mixed-algorithm chains, revocation, key validation, and algorithm confusion: 162 in all (Appendix B).
 
 ### v0-07
 

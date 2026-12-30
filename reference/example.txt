@@ -152,7 +152,8 @@ ok    malformed            tag name in capitals
 ok    malformed            padded base64url in c
 ok    malformed            a fraction in exp
 ok    malformed            a duplicate claim
-ok    malformed            credential over 2,048 octets
+ok    malformed            credential over 10,240 octets
+ok    malformed            Colophon-Signature over 16,384 octets
 ok    malformed            escaped surrogate in sub
 ok    malformed            noncharacter U+FFFF in scope
 ok    malformed            a CR alone in To
@@ -221,3 +222,30 @@ ok    from_mismatch        SMTPUTF8 local part with non-ASCII in another case
 ok    signature_invalid    signature iat 10 minutes after arrival
 ok    not_addressed        delivered to a mailbox not in To or Cc (Bcc)
 ok    replay_unchecked     replay store unavailable
+ok    verified             ES384 domain and agent keys
+ok    verified             ML-DSA-44 domain and agent keys
+ok    verified             ML-DSA-65 domain and agent keys
+ok    verified             ML-DSA-65 domain key with ES384 agent key
+ok    verified             ES384 domain key with ML-DSA-44 agent key
+ok    key_revoked          ES384 record with empty p=
+ok    key_revoked          ML-DSA-44 record with empty p=
+ok    key_revoked          ML-DSA-65 record with empty p=
+ok    key_not_found        ES384 domain key in compressed form (49 octets, not 97)
+ok    key_not_found        ES384 domain key not on curve P-384
+ok    key_not_found        ML-DSA-44 domain key of 1,311 octets
+ok    key_not_found        ML-DSA-65 domain key of 1,951 octets
+ok    credential_invalid   credential alg EdDSA against ES384 DNS key
+ok    credential_invalid   credential alg ML-DSA-44 against ML-DSA-65 DNS key
+ok    credential_invalid   credential alg ES384 against Ed25519 DNS key
+ok    credential_invalid   unsupported credential alg RS256
+ok    signature_invalid    ES384 agent key with signature alg EdDSA
+ok    signature_invalid    ML-DSA-65 agent key with signature alg ML-DSA-44
+ok    credential_invalid   ML-DSA-65 credential with tampered signature
+ok    signature_invalid    ML-DSA-65 agent signature with tampered body
+ok    signature_invalid    ES384 agent signature with tampered body
+ok    credential_invalid   ES384 agent key off curve in cnf.jwk
+ok    credential_invalid   ES384 agent key with 47-octet x in cnf.jwk
+ok    credential_invalid   ML-DSA-65 agent key of 1,951 octets in cnf.jwk
+ok    credential_invalid   AKP agent key with unsupported alg ML-DSA-87 in cnf.jwk
+ok    signature_invalid    ES384 signature in ASN.1 DER instead of 96-octet r||s
+ok    signature_invalid    ES384 signature with r = 0

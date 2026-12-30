@@ -7,24 +7,30 @@ from datetime import datetime, timezone
 import pytest
 
 from colophon_protocol import (
+    DEFAULT_ALGORITHM,
     AgentKey,
+    Algorithm,
     Credential,
     DomainKey,
     IssueError,
     Issuer,
     Named,
     NotVerified,
+    PublicKey,
     Reason,
     SigningError,
     Verified,
     Withheld,
     issuer,
+    revoked_dns_record,
     sign,
+    split_txt_record,
     verify,
 )
 from colophon_protocol._codec import jcs
-from colophon_protocol._jose import sign_ed25519
+from colophon_protocol._jose import sign_jws
 from colophon_protocol.compose import Attachment, compose_message
+from colophon_protocol.dns import StaticResolver
 from colophon_protocol.replay import MemoryReplayStore
 from colophon_protocol.signer import new_nonce
 
@@ -53,16 +59,47 @@ def _verify(message: bytes, **changes: object) -> Verified | NotVerified:
 # ---------------------------------------------------------------- keys
 
 
-def test_key_repr_hides_the_private_key() -> None:
-    key = DomainKey.generate()
-    assert key.private_jwk()["d"] not in repr(key)
+@pytest.mark.parametrize("algorithm", list(Algorithm))
+def test_key_repr_hides_the_private_key(algorithm: Algorithm) -> None:
+    key = DomainKey.generate(algorithm)
+    priv = key.private_jwk()
+    secret = priv["priv"] if "priv" in priv else priv["d"]
+    assert secret not in repr(key)
     assert "thumbprint" in repr(key)
+    assert algorithm.value in repr(key)
 
 
-def test_jwk_round_trip() -> None:
-    key = AgentKey.generate()
+def test_default_algorithm_is_mldsa65() -> None:
+    assert DEFAULT_ALGORITHM is Algorithm.MLDSA65
+    assert DomainKey.generate().algorithm is Algorithm.MLDSA65
+    assert AgentKey.generate().algorithm is Algorithm.MLDSA65
+
+
+@pytest.mark.parametrize("algorithm", list(Algorithm))
+def test_jwk_round_trip(algorithm: Algorithm) -> None:
+    key = AgentKey.generate(algorithm)
     assert AgentKey.from_jwk(key.private_jwk()) == key
     assert "d" not in key.public_jwk()
+    assert "priv" not in key.public_jwk()
+    assert PublicKey.from_jwk(key.public_jwk()) == key.public_key
+    assert key.public_key.thumbprint() == key.thumbprint()
+
+
+@pytest.mark.parametrize("algorithm", [Algorithm.ED25519, Algorithm.MLDSA44, Algorithm.MLDSA65])
+def test_from_seed_round_trip(algorithm: Algorithm) -> None:
+    seed = bytes(range(32))
+    k1 = DomainKey.from_seed(seed, algorithm)
+    k2 = DomainKey.from_seed(seed, algorithm)
+    assert k1 == k2
+    assert k1.algorithm is algorithm
+
+
+def test_from_scalar_round_trip() -> None:
+    key = DomainKey.generate(Algorithm.ES384)
+    from colophon_protocol._codec import b64url_decode
+
+    scalar = b64url_decode(key.private_jwk()["d"])
+    assert DomainKey.from_scalar(scalar) == key
 
 
 @pytest.mark.parametrize(
@@ -72,6 +109,10 @@ def test_jwk_round_trip() -> None:
         {"kty": "OKP", "crv": "Ed25519"},
         {"kty": "OKP", "crv": "Ed25519", "d": "not base64url!"},
         {"kty": "OKP", "crv": "Ed25519", "d": "AAAA"},
+        {"kty": "EC", "crv": "P-384"},
+        {"kty": "EC", "crv": "P-384", "d": "AAAA"},
+        {"kty": "AKP", "alg": "ML-DSA-65"},
+        {"kty": "AKP", "alg": "ML-DSA-87", "priv": "A" * 43},
     ],
 )
 def test_bad_jwk(jwk: dict[str, str]) -> None:
@@ -79,11 +120,21 @@ def test_bad_jwk(jwk: dict[str, str]) -> None:
         AgentKey.from_jwk(jwk)
 
 
-def test_jwk_x_must_match_d() -> None:
-    jwk = AgentKey.generate().private_jwk()
-    jwk["x"] = AgentKey.generate().public_jwk()["x"]
+def test_jwk_public_must_match_private() -> None:
+    ed_jwk = AgentKey.generate(Algorithm.ED25519).private_jwk()
+    ed_jwk["x"] = AgentKey.generate(Algorithm.ED25519).public_jwk()["x"]
     with pytest.raises(ValueError, match="does not match"):
-        AgentKey.from_jwk(jwk)
+        AgentKey.from_jwk(ed_jwk)
+
+    es_jwk = AgentKey.generate(Algorithm.ES384).private_jwk()
+    es_jwk["x"] = AgentKey.generate(Algorithm.ES384).public_jwk()["x"]
+    with pytest.raises(ValueError, match="does not match"):
+        AgentKey.from_jwk(es_jwk)
+
+    ml_jwk = AgentKey.generate(Algorithm.MLDSA65).private_jwk()
+    ml_jwk["pub"] = AgentKey.generate(Algorithm.MLDSA65).public_jwk()["pub"]
+    with pytest.raises(ValueError, match="does not match"):
+        AgentKey.from_jwk(ml_jwk)
 
 
 # ---------------------------------------------------------------- issuing
@@ -93,6 +144,15 @@ def test_dns_record() -> None:
     assert ISSUER.dns_name == "s1._colophon.acme.example"
     assert ISSUER.dns_record.startswith("v=COLOPHON0; k=ed25519; p=")
     assert ISSUER.revoked_record == "v=COLOPHON0; k=ed25519; p="
+    assert revoked_dns_record() == "v=COLOPHON0; k=mldsa65; p="
+    assert revoked_dns_record("es384") == "v=COLOPHON0; k=es384; p="
+
+    ml_issuer = Issuer("acme.example", "s2", DomainKey.generate(Algorithm.MLDSA65))
+    chunks = ml_issuer.dns_record_chunks
+    assert len(chunks) > 1
+    assert all(len(c) <= 255 for c in chunks)
+    assert "".join(chunks) == ml_issuer.dns_record
+    assert split_txt_record(ml_issuer.dns_record) == chunks
 
 
 def test_issued_credential_reads_back() -> None:
@@ -119,7 +179,7 @@ def test_issue_canonicalises_the_address() -> None:
         ({"sub": "has space"}, "sub"),
         ({"address": "agent@other.example"}, "at acme.example"),
         ({"address": "not an address"}, "subset"),
-        ({"agent_key": b"short"}, "32 octets"),
+        ({"agent_key": b"short"}, "length"),
         ({"principal": Named("")}, "§5.3"),
         ({"scope": "x" * 281}, "scope"),
         ({"scope": "line\nbreak"}, "scope"),
@@ -128,8 +188,8 @@ def test_issue_canonicalises_the_address() -> None:
         ({"extensions": {"plain": 1}}, "colon"),
         ({"extensions": {"x:f": 1.5}}, "I-JSON"),
         ({"extensions": {1: 2}}, "colon"),
-        ({"agent_key": b"\x01" + bytes(31)}, "small order"),  # the identity point
-        ({"agent_key": b"\xff" * 31 + b"\x7f"}, "canonical"),  # y = 2**255 - 1, not below p
+        ({"agent_key": b"\x01" + bytes(31)}, "not a valid ed25519"),  # the identity point
+        ({"agent_key": b"\xff" * 31 + b"\x7f"}, "not a valid ed25519"),  # y = 2**255 - 1
         ({"agent_key": "not a key"}, "AgentKey"),
     ],
 )
@@ -142,8 +202,8 @@ def test_issue_checks_the_agent_key_before_signing(monkeypatch: pytest.MonkeyPat
     def no_signing(*args: object) -> None:
         raise AssertionError("the domain key signed")
 
-    monkeypatch.setattr(issuer, "sign_ed25519", no_signing)
-    with pytest.raises(IssueError, match="small order"):
+    monkeypatch.setattr(issuer, "sign_jws", no_signing)
+    with pytest.raises(IssueError, match="not a valid ed25519"):
         credential(agent_key=b"\x01" + bytes(31))
 
 
@@ -157,7 +217,9 @@ def _token_without_iss() -> str:
         "exp": ISSUED + 3600,
     }
     header = {"alg": "EdDSA", "kid": ISSUER.selector, "typ": "colophon-cred+jwt"}
-    signing_input, signature = sign_ed25519(ISSUER.key.private_key, header, jcs(claims))
+    signing_input, signature = sign_jws(
+        ISSUER.key.algorithm, ISSUER.key.private_key, header, jcs(claims)
+    )
     return f"{signing_input}.{signature}"
 
 
@@ -292,3 +354,46 @@ def test_header_is_folded() -> None:
     head = signed.split(b"\r\n\r\n", 1)[0]
     assert all(len(line) <= 78 for line in head.split(b"\r\n"))
     assert signed.startswith(b"Colophon-Signature: v=0;\r\n c=")
+
+
+@pytest.mark.parametrize(
+    ("domain_alg", "agent_alg"),
+    [
+        (Algorithm.MLDSA65, Algorithm.MLDSA65),
+        (Algorithm.MLDSA44, Algorithm.MLDSA44),
+        (Algorithm.ES384, Algorithm.ES384),
+        (Algorithm.ED25519, Algorithm.ED25519),
+        (Algorithm.MLDSA65, Algorithm.ES384),
+        (Algorithm.ES384, Algorithm.MLDSA44),
+    ],
+)
+def test_end_to_end_all_algorithms(domain_alg: Algorithm, agent_alg: Algorithm) -> None:
+    dom_key = DomainKey.generate(domain_alg)
+    ag_key = AgentKey.generate(agent_alg)
+    iss = Issuer("acme.example", "s1", dom_key)
+    cred = iss.issue(
+        sub="ag_pqc1",
+        address="maple-tiger-27@acme.example",
+        agent_key=ag_key.public_key,
+        issued_at=ISSUED,
+        principal=Named("Maria Ortiz"),
+        scope="Books tables.",
+    )
+    assert cred.domain_algorithm is domain_alg
+    assert cred.agent_algorithm is agent_alg
+    signed = sign(_message(), credential=cred, agent_key=ag_key, signed_at=SIGNED)
+    # Publish as chunked DNS TXT record
+    dns_resolver = StaticResolver({iss.dns_name: ["".join(iss.dns_record_chunks)]})
+    verdict = verify(signed, receipt(), resolver=dns_resolver, replay_store=MemoryReplayStore())
+    assert isinstance(verdict, Verified), verdict
+    assert verdict.domain_algorithm is domain_alg
+    assert verdict.agent.key_algorithm is agent_alg
+    assert verdict.agent.key_thumbprint == ag_key.thumbprint()
+    assert verdict.domain_key == dom_key.public_bytes
+    assert verdict.to_json()["domain_algorithm"] == domain_alg.value
+    assert verdict.agent.to_json()["key_algorithm"] == agent_alg.value
+
+    # Revoking the selector immediately returns key_revoked
+    revoked_resolver = StaticResolver({iss.dns_name: [revoked_dns_record(domain_alg)]})
+    revoked = verify(signed, receipt(), resolver=revoked_resolver, replay_store=MemoryReplayStore())
+    assert revoked == NotVerified(Reason.KEY_REVOKED)

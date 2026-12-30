@@ -7,26 +7,41 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from colophon_protocol._addresses import AddressError, canonical_addr_spec, valid_canonical_address
+from colophon_protocol._algorithms import (
+    DEFAULT_ALGORITHM,
+    Algorithm,
+    PublicKey,
+    public_key_to_jwk,
+    split_txt_record,
+    valid_public_key,
+)
 from colophon_protocol._carriage import MAX_CREDENTIAL_BYTES
-from colophon_protocol._codec import b64url_encode, jcs, parse_ijson
+from colophon_protocol._codec import jcs, parse_ijson
 from colophon_protocol._credential import (
     CREDENTIAL_TYPE,
     MAX_LIFETIME,
     check_claims,
     parse_principal,
 )
-from colophon_protocol._ed25519 import valid_public_key
 from colophon_protocol._fail import Fail
 from colophon_protocol._grammar import MAX_SCOPE_BYTES, is_agent_id, is_plain_text, is_selector
-from colophon_protocol._jose import parse_compact, sign_ed25519
+from colophon_protocol._jose import parse_compact, sign_jws
 from colophon_protocol._record import format_record, format_revoked_record
 from colophon_protocol.errors import IssueError
 from colophon_protocol.keys import AgentKey, DomainKey
 from colophon_protocol.model import Principal, Withheld
 
-__all__ = ["Credential", "Issuer"]
+__all__ = ["Credential", "Issuer", "revoked_dns_record"]
 
 _RESERVED = frozenset({"iss", "sub", "from", "cnf", "principal", "scope", "iat", "exp"})
+
+
+def revoked_dns_record(algorithm: Algorithm | str = DEFAULT_ALGORITHM) -> str:
+    """Return the revoking TXT record value (empty ``p=``, §4.2) for ``algorithm``.
+
+    Use this during emergency revocation when the compromised private key is unavailable.
+    """
+    return format_revoked_record(Algorithm.parse(algorithm))
 
 
 @dataclass(frozen=True, slots=True)
@@ -43,6 +58,8 @@ class Credential:
     issued_at: int
     expires_at: int
     agent_public_key: bytes = field(repr=False)
+    domain_algorithm: Algorithm = Algorithm.ED25519
+    agent_algorithm: Algorithm = Algorithm.ED25519
 
     def __str__(self) -> str:
         return self.token
@@ -56,7 +73,8 @@ class Credential:
         jws = parse_compact(token, detached=False)
         header, claims = jws.header, jws.payload
         selector = header.get("kid")
-        if header.get("alg") != "EdDSA" or header.get("typ") != CREDENTIAL_TYPE:
+        domain_alg = Algorithm.from_jws_alg(header.get("alg"))
+        if domain_alg is None or header.get("typ") != CREDENTIAL_TYPE:
             raise ValueError("not a Colophon credential")
         if "crit" in header or not isinstance(selector, str) or not is_selector(selector):
             raise ValueError("credential header is invalid")
@@ -79,6 +97,8 @@ class Credential:
             issued_at=checked.issued_at,
             expires_at=checked.expires_at,
             agent_public_key=checked.agent_key,
+            domain_algorithm=domain_alg,
+            agent_algorithm=checked.agent_algorithm,
         )
 
 
@@ -87,6 +107,57 @@ def _host(value: str) -> str:
         return canonical_addr_spec(f"x@{value}").rpartition("@")[2]
     except AddressError:
         raise IssueError(f"{value!r} is not a host in the v0 subset (§6.4)") from None
+
+
+def _coerce_agent_public(
+    agent_key: AgentKey | PublicKey | Mapping[str, Any] | bytes,
+    agent_algorithm: Algorithm | str | None,
+) -> tuple[Algorithm, bytes]:
+    if isinstance(agent_key, AgentKey):
+        if (
+            agent_algorithm is not None
+            and Algorithm.parse(agent_algorithm) is not agent_key.algorithm
+        ):
+            raise IssueError("agent_algorithm does not match agent_key.algorithm")
+        return agent_key.algorithm, agent_key.public_bytes
+    if isinstance(agent_key, PublicKey):
+        if (
+            agent_algorithm is not None
+            and Algorithm.parse(agent_algorithm) is not agent_key.algorithm
+        ):
+            raise IssueError("agent_algorithm does not match agent_key.algorithm")
+        return agent_key.algorithm, agent_key.public_bytes
+    if isinstance(agent_key, Mapping):
+        try:
+            pub = PublicKey.from_jwk(agent_key)
+        except ValueError as exc:
+            raise IssueError(f"invalid agent public JWK: {exc}") from None
+        if agent_algorithm is not None and Algorithm.parse(agent_algorithm) is not pub.algorithm:
+            raise IssueError("agent_algorithm does not match agent_key JWK")
+        return pub.algorithm, pub.public_bytes
+    if isinstance(agent_key, (bytes, bytearray, memoryview)):
+        raw = bytes(agent_key)
+        if agent_algorithm is not None:
+            try:
+                alg = Algorithm.parse(agent_algorithm)
+            except ValueError as exc:
+                raise IssueError(str(exc)) from None
+        else:
+            inferred = Algorithm.from_public_key_length(len(raw))
+            if inferred is None:
+                raise IssueError(
+                    f"agent public key length {len(raw)} does not match any supported algorithm "
+                    "(32 for ed25519, 97 for es384, 1312 for mldsa44, 1952 for mldsa65)"
+                )
+            alg = inferred
+        if len(raw) != alg.public_key_length:
+            raise IssueError(f"a {alg.value} public key is {alg.public_key_length} octets")
+        if not valid_public_key(alg, raw):
+            raise IssueError(f"the agent key is not a valid {alg.value} public key (§6.5)")
+        return alg, raw
+    raise IssueError(
+        "agent_key must be an AgentKey, PublicKey, public JWK, or raw public key bytes"
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -110,28 +181,35 @@ class Issuer:
 
     @property
     def dns_record(self) -> str:
-        """The TXT record value."""
-        return format_record(self.key.public_bytes)
+        """The joined TXT record value."""
+        return format_record(self.key.public_bytes, self.key.algorithm)
+
+    @property
+    def dns_record_chunks(self) -> tuple[str, ...]:
+        """The TXT record split into <=255-octet character strings for DNS publishing (§4.1)."""
+        return split_txt_record(self.dns_record)
 
     @property
     def revoked_record(self) -> str:
         """The TXT record value that revokes this selector (§4.2)."""
-        return format_revoked_record()
+        return format_revoked_record(self.key.algorithm)
 
     def issue(
         self,
         *,
         sub: str,
         address: str,
-        agent_key: AgentKey | bytes,
+        agent_key: AgentKey | PublicKey | Mapping[str, Any] | bytes,
         issued_at: int,
         principal: Principal | None = None,
         scope: str | None = None,
         lifetime: int = MAX_LIFETIME,
         extensions: Mapping[str, Any] | None = None,
+        agent_algorithm: Algorithm | str | None = None,
     ) -> Credential:
-        """Issue a credential (§5). ``agent_key`` is the agent's key or its raw public key: an
-        issuer certifies only a key it holds or has proof of possession for (§5.5).
+        """Issue a credential (§5). ``agent_key`` is the agent's key, its ``PublicKey``, its public
+        JWK, or its raw public key octets: an issuer certifies only a key it holds or has proof of
+        possession for (§5.5).
 
         ``extensions`` are extra claims; each name must contain a colon (§5.1, §11).
 
@@ -145,16 +223,7 @@ class Issuer:
             raise IssueError(f"{address!r} is not an address in the v0 subset (§6.4)") from None
         if not valid_canonical_address(canonical) or canonical.rpartition("@")[2] != self.host:
             raise IssueError(f"the address must be at {self.host}")
-        if isinstance(agent_key, AgentKey):
-            public = agent_key.public_bytes
-        elif isinstance(agent_key, (bytes, bytearray, memoryview)):
-            public = bytes(agent_key)
-        else:
-            raise IssueError("agent_key is an AgentKey or the 32 octets of a public key")
-        if len(public) != 32:
-            raise IssueError("an Ed25519 public key is 32 octets")
-        if not valid_public_key(public):
-            raise IssueError("the agent key is not canonical, or is of small order (§6.5)")
+        ag_alg, public = _coerce_agent_public(agent_key, agent_algorithm)
         principal = Withheld() if principal is None else principal
         if parse_principal(principal.to_json()) != principal:
             raise IssueError("the principal does not meet §5.3")
@@ -168,7 +237,7 @@ class Issuer:
             "iss": self.host,
             "sub": sub,
             "from": canonical,
-            "cnf": {"jwk": {"crv": "Ed25519", "kty": "OKP", "x": b64url_encode(public)}},
+            "cnf": {"jwk": public_key_to_jwk(ag_alg, public)},
             "principal": principal.to_json(),
             "iat": issued_at,
             "exp": issued_at + lifetime,
@@ -184,11 +253,19 @@ class Issuer:
             parse_ijson(payload)  # the verifier's JSON rules (§5.1)
         except ValueError as exc:
             raise IssueError(f"claims are not I-JSON: {exc}") from None
-        header = {"alg": "EdDSA", "kid": self.selector, "typ": CREDENTIAL_TYPE}
-        signing_input, signature = sign_ed25519(self.key.private_key, header, payload)
+        header = {
+            "alg": self.key.algorithm.jws_alg,
+            "kid": self.selector,
+            "typ": CREDENTIAL_TYPE,
+        }
+        signing_input, signature = sign_jws(
+            self.key.algorithm, self.key.private_key, header, payload
+        )
         token = f"{signing_input}.{signature}"
         if len(token) > MAX_CREDENTIAL_BYTES:
-            raise IssueError(f"the credential is {len(token)} octets; the cap is 2048 (§5.1)")
+            raise IssueError(
+                f"the credential is {len(token)} octets; the cap is {MAX_CREDENTIAL_BYTES} (§5.1)"
+            )
         try:
             return Credential.parse(token)
         except ValueError as exc:  # every claim was checked above; this would be a library bug

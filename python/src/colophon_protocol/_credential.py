@@ -6,8 +6,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from colophon_protocol._addresses import valid_canonical_address
-from colophon_protocol._codec import b64url_decode, b64url_encode, b64url_sha256, jcs
-from colophon_protocol._ed25519 import valid_public_key
+from colophon_protocol._algorithms import Algorithm, jwk_thumbprint, public_key_from_jwk
 from colophon_protocol._fail import Fail
 from colophon_protocol._grammar import (
     MAX_NAME_BYTES,
@@ -18,15 +17,28 @@ from colophon_protocol._grammar import (
 )
 from colophon_protocol.model import Named, Principal, Pseudonymous, Reason, Withheld
 
+__all__ = [
+    "CREDENTIAL_TYPE",
+    "MAX_LIFETIME",
+    "Claims",
+    "check_claims",
+    "check_header",
+    "jwk_thumbprint",
+    "parse_principal",
+]
+
 CREDENTIAL_TYPE = "colophon-cred+jwt"
 MAX_LIFETIME = 24 * 3600
 
 
-def check_header(header: dict[str, Any], claims: dict[str, Any], host: str) -> str:
-    """Step 8. Returns the selector."""
+def check_header(
+    header: dict[str, Any], claims: dict[str, Any], host: str
+) -> tuple[str, Algorithm]:
+    """Step 8. Returns ``(selector, algorithm)``."""
     selector = header.get("kid")
-    if header.get("alg") != "EdDSA":
-        raise Fail(Reason.CREDENTIAL_INVALID, "credential alg is not EdDSA")
+    algorithm = Algorithm.from_jws_alg(header.get("alg"))
+    if algorithm is None:
+        raise Fail(Reason.CREDENTIAL_INVALID, "credential alg is not supported")
     if header.get("typ") != CREDENTIAL_TYPE:
         raise Fail(Reason.CREDENTIAL_INVALID, f"credential typ is not {CREDENTIAL_TYPE}")
     if "crit" in header:
@@ -35,7 +47,7 @@ def check_header(header: dict[str, Any], claims: dict[str, Any], host: str) -> s
         raise Fail(Reason.CREDENTIAL_INVALID, "kid is not a valid selector")
     if claims.get("iss") != host:
         raise Fail(Reason.CREDENTIAL_INVALID, "iss is not the From host")
-    return selector
+    return selector, algorithm
 
 
 def parse_principal(value: object) -> Principal | None:
@@ -54,11 +66,6 @@ def parse_principal(value: object) -> Principal | None:
     return None
 
 
-def jwk_thumbprint(public_key: bytes) -> str:
-    """RFC 7638 thumbprint of an Ed25519 public key (RFC 8037 §2): SHA-256, base64url."""
-    return b64url_sha256(jcs({"crv": "Ed25519", "kty": "OKP", "x": b64url_encode(public_key)}))
-
-
 @dataclass(frozen=True, slots=True)
 class Claims:
     """The claims after step 13: every one has its type and grammar."""
@@ -71,6 +78,7 @@ class Claims:
     issued_at: int
     expires_at: int
     agent_key: bytes
+    agent_algorithm: Algorithm
 
 
 def check_claims(claims: dict[str, Any]) -> Claims:
@@ -98,17 +106,12 @@ def check_claims(claims: dict[str, Any]) -> Claims:
         raise invalid("scope is not plain text of 1 to 280 octets")
     cnf = claims.get("cnf")
     jwk = cnf.get("jwk") if isinstance(cnf, dict) else None
-    if not isinstance(jwk, dict) or jwk.get("kty") != "OKP" or jwk.get("crv") != "Ed25519":
-        raise invalid("cnf.jwk is not an Ed25519 OKP key")
-    x = jwk.get("x")
+    if not isinstance(jwk, dict):
+        raise invalid("cnf.jwk is not a JSON object")
     try:
-        key = b64url_decode(x) if isinstance(x, str) else b""
-    except ValueError:
-        key = b""
-    if len(key) != 32:
-        raise invalid("cnf.jwk.x is not 32 octets of base64url")
-    if not valid_public_key(key):
-        raise invalid("cnf.jwk.x is not a valid Ed25519 public key (§6.5)")
+        agent_alg, key = public_key_from_jwk(jwk)
+    except ValueError as exc:
+        raise invalid(f"cnf.jwk: {exc}") from None
     return Claims(
         iss=str(claims["iss"]),
         sub=sub,
@@ -118,4 +121,5 @@ def check_claims(claims: dict[str, Any]) -> Claims:
         issued_at=iat,
         expires_at=exp,
         agent_key=key,
+        agent_algorithm=agent_alg,
     )
