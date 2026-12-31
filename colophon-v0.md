@@ -810,7 +810,7 @@ It reuses v0's credential and signature unchanged, and adds the task part to the
 
 ## 15. Open issues
 
-No open issue blocks v0 final. Issues 1, 2, 4, 5 and 6 are resolved, and stay here for the record.
+No open issue blocks v0 final. Issues 1, 2, 4, 5, 6 and 8 are resolved, and stay here for the record.
 
 1. **Will the header survive?** Resolved in v0-05: header carriage (§6.2) stays. The test is in `tests/header-survival/` of this specification's repository.
    - **Sender.** A domain whose mail its email provider signs with DKIM.
@@ -853,6 +853,7 @@ No open issue blocks v0 final. Issues 1, 2, 4, 5 and 6 are resolved, and stay he
    - **Algorithms.** Decided: `mldsa65` (`ML-DSA-65`, FIPS 204 Category 3, RFC 9964 `AKP`, RECOMMENDED default), `mldsa44` (`ML-DSA-44`, Category 2 compact PQC), `es384` (`ES384`, NIST P-384, compact classical interim retained by the Dec 30, 2026 guidance), and legacy `ed25519` (`EdDSA`, backward-compatible verification). Not chosen: `ML-DSA-87`, whose header (~17.5–18.1 KiB) exceeds half of the 32 KiB per-header limit of major mail systems and whose 3.5 KiB DNS TXT record approaches provider TXT limits.
    - **Size caps (§7.7).** Decided: raise `c` from 2,048 to 10,240 octets and `Colophon-Signature` from 2,560 to 16,384 octets. `ML-DSA-65` needs ~8.3–8.9 KiB for `c` and ~12.9–13.5 KiB total, leaving headroom for extensions while staying at half of Gmail and Exchange Online's 32 KiB per-header limit.
    - **P-384 DNS encoding (§4.1, §6.5).** Decided: 97-octet SEC1 uncompressed point (`0x04 || x || y`) in DNS `p=`, and fixed 48-octet `x` and `y` in `cnf.jwk`. Uncompressed SEC1 is natively supported by OpenSSL, WebCrypto (`raw`), Go, and Rust without custom decompression, and fits in a single 255-octet DNS TXT string (153 octets). Not chosen: 49-octet compressed SEC1, which WebCrypto does not accept natively.
+   - **Found in deployment.** On 2026-12-30, Pangolin (`heypangolin.com`) rotated its production Colophon domain and agent keys from `ed25519` to `mldsa65`, publishing the 2,629-octet DNS record as 11 quoted 255-octet TXT chunks. A live `ML-DSA-65` message (`Colophon-Signature` of 13,066 octets, covered by companion DKIM) traversed SMTP relay and inbound delivery intact, passed aligned DKIM, and verified on receipt against live DNS.
 
 ## Appendix A. Worked example
 
@@ -1124,7 +1125,7 @@ Two inputs stand for the receiver's state. `dns_misses` is the number of misses 
 
 Some of these changes would also break DKIM in real mail. The vectors test the Colophon checks alone, with the DKIM result given as an input.
 
-The sketch does not check DKIM or query DNS: both are inputs. It handles every address form v0 allows: dot-atom local parts, non-ASCII ones included, and ASCII domains. It reads header sections and MIME structure with its own parser, as §6.1 specifies, not with a mail library, and checks Ed25519 keys and signatures as §6.5 specifies.
+The sketch does not check DKIM or query DNS: both are inputs. It handles every address form v0 allows: dot-atom local parts, non-ASCII ones included, and ASCII domains. It reads header sections and MIME structure with its own parser, as §6.1 specifies, not with a mail library, and checks ML-DSA-65, ML-DSA-44, ES384, and Ed25519 keys and signatures as §6.5 specifies.
 
 ## Appendix C. Formal model
 
